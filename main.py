@@ -10,7 +10,7 @@ from typing import Any
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
-from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+from astrbot.api.util import get_astrbot_plugin_data_path
 
 from .services.avatar_cache import AvatarCacheService
 from .services.backup import BackupService
@@ -88,6 +88,7 @@ class IconicQuotesPlugin(Star):
             operations=self.operations,
             backups=self.backups,
             sessions=self.sessions,
+            plugin_name=PLUGIN_NAME,
         )
         self.web = WebApi(
             config=config,
@@ -182,6 +183,10 @@ class IconicQuotesPlugin(Star):
     # 指令 -------------------------------------------------------------
 
     def _wake_prefixes(self, event: AstrMessageEvent) -> Any:
+        # 4.30 起框架记录本次实际消费的唤醒前缀，并支持按会话覆盖前缀，优先用它。
+        consumed = event.get_extra("_consumed_wake_prefix")
+        if isinstance(consumed, str) and consumed:
+            return [consumed]
         try:
             return self.context.get_config(
                 getattr(event, "unified_msg_origin", None)

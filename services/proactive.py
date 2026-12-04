@@ -79,6 +79,23 @@ class SessionRegistry:
         await self.storage.save_group_session(group_id, **info)
 
 
+def plugin_enabled(context: Any, umo: str, plugin_name: str) -> bool:
+    """按会话的生效配置判断本插件是否启用。
+
+    AstrBot 4.30 起可按会话覆盖 ``plugin_set`` / ``disabled_plugins``；消息事件由框架过滤，
+    定时推送没有事件，需要自己检查，避免向已禁用本插件的群主动发消息。
+    """
+    try:
+        config = context.get_config(umo)
+        disabled = config.get("disabled_plugins") or []
+        enabled = config.get("plugin_set") or ["*"]
+    except Exception:  # noqa: BLE001 - 读不到配置时沿用旧行为。
+        return True
+    if plugin_name in disabled:
+        return False
+    return "*" in enabled or plugin_name in enabled
+
+
 def is_due(now: datetime, clock: str, last_date: str | None) -> bool:
     """今天还没推送过，且当前时间在配置时间之后的补发窗口内。"""
     if last_date == now.date().isoformat():
@@ -100,8 +117,10 @@ class Scheduler:
         operations: QuoteOperations,
         backups: BackupService,
         sessions: SessionRegistry,
+        plugin_name: str,
     ):
         self.context = context
+        self.plugin_name = plugin_name
         self.settings = settings
         self.storage = storage
         self.operations = operations
@@ -135,6 +154,8 @@ class Scheduler:
         for group_id, info in list(self.sessions.sessions.items()):
             values = self.settings.for_group(group_id)
             if not PermissionService.group_allows(values, group_id):
+                continue
+            if not plugin_enabled(self.context, info["umo"], self.plugin_name):
                 continue
             for name, enabled, clock, push in (
                 (

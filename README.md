@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.1.0-blue" alt="Version 2.1.0"></a>
-  <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.29.0%20%3C5-blue" alt="AstrBot >=4.29.0 <5"></a>
+  <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.30.0%20%3C5-blue" alt="AstrBot >=4.30.0 <5"></a>
   <img src="https://img.shields.io/badge/platform-OneBot%2011%20%7C%20QQ-blue" alt="OneBot 11 / QQ">
   <a href="./LICENSE.txt"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="AGPL-3.0"></a>
 </p>
@@ -46,7 +46,7 @@
 
 运行要求：
 
-- AstrBot `>=4.29.0,<5`
+- AstrBot `>=4.30.0,<5`（AstrBot 4.30 起需要 Python 3.12+）
 - OneBot 11 / QQ，使用 `aiocqhttp` 适配器
 - Python 依赖：`aiohttp>=3.9,<4`、`Pillow>=11.2.1,<13`
 

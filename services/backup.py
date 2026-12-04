@@ -154,7 +154,8 @@ class BackupService:
         prefix: str = MANUAL_PREFIX,
     ) -> Path:
         self.backups_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+        # 带微秒：清理按文件名排序，同一秒内多次导出也要保持先后顺序。
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         target = self.backups_dir / f"{prefix}{stamp}-{uuid.uuid4().hex[:6]}.zip"
         records_blob = (
             ("\n".join(payload for _, payload in rows) + "\n").encode() if rows else b""
