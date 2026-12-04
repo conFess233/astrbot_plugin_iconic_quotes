@@ -1,4 +1,9 @@
 {
+  "metadata": {
+    "display_name": "Iconic Quotes",
+    "short_desc": "Record and replay memorable QQ group messages: text, images, stickers, replies and merged forwards",
+    "desc": "Capture group members' text, images, QQ emoji, store stickers, reply chains and merged forwards, then send them back as random quotes or per-member collections."
+  },
   "views": {
     "manage": {
       "title": "Iconic Quotes",

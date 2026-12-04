@@ -1,4 +1,8 @@
 {
+  "metadata": {
+    "display_name": "群典",
+    "short_desc": "记录并查询 QQ 群聊中的文字、图片、表情、回复与合并转发金句"
+  },
   "views": {
     "manage": {
       "title": "群典管理",
