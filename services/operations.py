@@ -1,4 +1,4 @@
-"""聊天侧业务流程：统一的准入检查，以及添加、查询、爆典、统计、帮助与删除。"""
+"""聊天侧业务流程：分通道冷却、收录/连录/撤回、多维检索、爆典、猜猜看、月报、投票与删除。"""
 
 from __future__ import annotations
 
@@ -6,10 +6,11 @@ import asyncio
 import contextlib
 import math
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -17,19 +18,26 @@ import astrbot.api.message_components as Comp
 from astrbot.api import logger
 
 from ..models import QuoteRecord
-from ..utils.hashing import calculate_record_hash, normalize_search
+from ..utils.hashing import (
+    calculate_record_hash,
+    normalize_search,
+    split_search_terms,
+)
 from ..utils.help import build_help_text, operation_usage
 from ..utils.randomization import resolve_send_count
-from ..utils.timefmt import error_reason, local_time
-from ..utils.validation import parse_record_id
+from ..utils.timefmt import display_record_time, error_reason, local_time
+from ..utils.validation import extract_tags, parse_record_id
 from .avatar_cache import AvatarCacheService
 from .capture import CaptureError, CaptureSession, QuoteCapture
-from .command_parser import call_input, capture_source_count
-from .cooldown import GroupCooldown
+from .command_parser import CallInput, call_input, capture_source_count, parse_add_tail
+from .cooldown import GroupCooldown, channel_for
+from .events import QuoteEventBus
 from .forward_builder import BurstHeader, ForwardBuilder, missing_reply_warning
-from .insights import compute, ranking_text, user_text
+from .guess_game import GuessGameService, GuessSession
+from .insights import build_report_data, compute, ranking_text, user_text
 from .media import MediaStore
 from .members import MemberService, RoleLookupError
+from .onebot import raw_reply_data
 from .permissions import PermissionService
 from .reactions import ReactionTracker
 from .renderer import CardRenderer
@@ -46,6 +54,11 @@ OPERATION_LABELS = {
     "info": "统计查询",
     "delete": "删除",
     "help": "帮助",
+    "undo": "撤回",
+    "star": "精选",
+    "guess": "猜猜看",
+    "report": "月报",
+    "search_list": "列表搜索",
 }
 RESULT_LABELS = {
     "success": "成功",
@@ -61,9 +74,7 @@ RESULT_LABELS = {
 DELETE_CONFIRM_SECONDS = 60
 RANKING_LIMIT = 10
 RANDOM_BATCH = 20
-# 表情投票遇到冷却时在后台等待，不能因此丢掉已经达到阈值的那一票。
-REACTION_RETRY_SECONDS = 1.0
-REACTION_RETRIES = 30
+SEARCH_LIST_LIMIT = 8
 
 
 class UsageError(ValueError):
@@ -91,8 +102,19 @@ def format_bytes(value: int) -> str:
     return f"{number:.1f} GB"
 
 
+def _excerpt(record: QuoteRecord, limit: int = 36) -> str:
+    text = record.searchable_text().replace("\n", " ").strip()
+    if not text:
+        text = (
+            f"[图片×{len(record.image_segments())}]"
+            if record.image_segments()
+            else "[消息]"
+        )
+    return text if len(text) <= limit else f"{text[:limit]}…"
+
+
 class QuoteOperations:
-    """聊天指令、关键词与戳一戳共用的业务入口。"""
+    """聊天指令、关键词、戳一戳与定时推送共用的业务入口。"""
 
     def __init__(
         self,
@@ -107,6 +129,7 @@ class QuoteOperations:
         builder: ForwardBuilder,
         sender: Sender,
         cards: CardRenderer,
+        events: QuoteEventBus | None = None,
     ):
         self.settings = settings
         self.storage = storage
@@ -118,22 +141,62 @@ class QuoteOperations:
         self.builder = builder
         self.sender = sender
         self.cards = cards
+        self.events = events
         self.cooldown = GroupCooldown()
-        # 媒体容量预留、文件写入与孤儿文件删除要和数据库登记保持一致，跨群串行。
         self.media_lock = asyncio.Lock()
         self.pending_deletions: dict[tuple[str, str], PendingDeletion] = {}
-        self.reactions = ReactionTracker()
+        self.reactions = ReactionTracker(storage)
+        self.guess_game = GuessGameService(storage)
+
+    def _emit_record(
+        self,
+        event_name: str,
+        record: QuoteRecord,
+        *,
+        operator_id: str,
+        source: str,
+    ) -> None:
+        if self.events is None:
+            return
+        participants = sorted({a.user_id for a in record.iter_authors() if a.user_id})
+        self.events.emit(
+            event_name,
+            group_id=record.group_id,
+            record_id=record.id,
+            record_type=record.type,
+            author_id=record.author.user_id if record.author else None,
+            participant_ids=participants,
+            operator_id=operator_id,
+            source=source,
+            tags=list(record.tags),
+            text_preview=_excerpt(record, 80),
+        )
+
+    @staticmethod
+    def _targets(event: Any, ctx: OperationContext) -> list[str]:
+        if isinstance(ctx.call, CallInput):
+            return ctx.call.targets
+        return call_input(event).targets
 
     # 准入与异常边界 ---------------------------------------------------
 
     async def run(
-        self, event: Any, operation: str, action: Action, *, trigger_source: str
+        self,
+        event: Any,
+        operation: str,
+        action: Action,
+        *,
+        trigger_source: str,
+        permission: str | None = None,
+        call: CallInput | None = None,
     ) -> None:
-        """统一执行平台、名单、冷却、角色权限和异常反馈。"""
+        """统一执行平台、名单、分通道冷却、角色权限和异常反馈。"""
         event.should_call_llm(False)
         platform = event.get_platform_name()
         group_id = str(event.get_group_id() or "")
         user_id = str(event.get_sender_id() or "")
+        perm_op = permission or operation
+        channel = channel_for(operation)
         label = (
             "戳一戳发送"
             if trigger_source == "poke"
@@ -161,55 +224,44 @@ class QuoteOperations:
                 if platform == "aiocqhttp" and group_id
                 else self.settings.global_settings()
             )
-        except Exception:  # noqa: BLE001 - 配置错误必须隔离在 Handler 边界。
+        except Exception:  # noqa: BLE001
             logger.exception("群典：配置读取失败")
             await self.sender.notice(event, "群典插件配置无效，请联系管理员。")
             return
         if platform != "aiocqhttp" or not group_id:
-            key = group_id or f"private:{platform}:{user_id}"
-            decision = await self.cooldown.try_enter(key)
-            if not decision.accepted:
-                if decision.should_notify:
-                    await self.sender.notice(event, values["cooldown_message"])
-                log("cooldown")
-                return
-            sent = await self.sender.notice(event, "当前平台或会话不支持群典功能。")
-            await self.cooldown.leave(
-                key, values["global_cooldown_ms"], sent_message=sent
-            )
+            await self.sender.notice(event, "当前平台或会话不支持群典功能。")
             log("unsupported_platform_or_session")
             return
         if not self.permissions.list_allows(values, group_id, user_id):
             log("list_blocked")
             return
-        # 先查权限：没有权限的人不占用群冷却，不影响其他成员。
-        try:
-            allowed = await self.permissions.allows(event, values, operation)
-        except RoleLookupError as exc:
-            failure = error_reason(exc)
-            if self.cooldown.allow_notice(
-                group_id, user_id, values["global_cooldown_ms"]
-            ):
-                await self.sender.notice(event, "暂时无法验证群权限。")
-            log("permission_lookup_failed")
-            return
-        if not allowed:
-            if self.cooldown.allow_notice(
-                group_id, user_id, values["global_cooldown_ms"]
-            ):
-                await self.sender.notice(event, "你没有执行此操作的权限。")
-            log("permission_denied")
-            return
-        # 戳一戳很容易连续触发，冷却中不回复。
+        if perm_op in {"add", "query", "burst", "info", "delete", "help"}:
+            try:
+                allowed = await self.permissions.allows(event, values, perm_op)
+            except RoleLookupError as exc:
+                failure = error_reason(exc)
+                if self.cooldown.allow_notice(
+                    group_id, user_id, values["global_cooldown_ms"]
+                ):
+                    await self.sender.notice(event, "暂时无法验证群权限。")
+                log("permission_lookup_failed")
+                return
+            if not allowed:
+                if self.cooldown.allow_notice(
+                    group_id, user_id, values["global_cooldown_ms"]
+                ):
+                    await self.sender.notice(event, "你没有执行此操作的权限。")
+                log("permission_denied")
+                return
         decision = await self.cooldown.try_enter(
-            group_id, quiet=trigger_source == "poke"
+            group_id, quiet=trigger_source == "poke", channel=channel
         )
         if not decision.accepted:
             if decision.should_notify:
                 await self.sender.notice(event, values["cooldown_message"])
             log("cooldown")
             return
-        ctx = OperationContext(values)
+        ctx = OperationContext(values, call=call)
         result = "success"
         try:
             await action(event, ctx)
@@ -234,7 +286,7 @@ class QuoteOperations:
         except (CaptureError, StorageError, ValueError) as exc:
             result, failure = "operation_failed", error_reason(exc)
             await self.sender.text(event, ctx, f"操作失败：{exc}")
-        except Exception as exc:  # noqa: BLE001 - Handler 边界必须隔离未知插件/适配器异常。
+        except Exception as exc:  # noqa: BLE001
             result = "unexpected_error"
             logger.exception("群典：%s失败，原因=%s", label, error_reason(exc))
             with contextlib.suppress(Exception):
@@ -243,12 +295,17 @@ class QuoteOperations:
             if result != "unexpected_error":
                 log(result)
             await self.cooldown.leave(
-                group_id, values["global_cooldown_ms"], sent_message=ctx.sent
+                group_id,
+                values["global_cooldown_ms"],
+                sent_message=ctx.sent,
+                channel=channel,
             )
 
-    # 添加 -------------------------------------------------------------
+    # 添加与连录 -------------------------------------------------------
 
-    async def add(self, event: Any, ctx: OperationContext) -> None:
+    async def add(
+        self, event: Any, ctx: OperationContext, argument: str | None = None
+    ) -> None:
         values = ctx.values
         sources = capture_source_count(event)
         if sources != 1:
@@ -258,12 +315,46 @@ class QuoteOperations:
                 else "一次只能添加一个引用或合并转发来源。",
                 "add",
             )
+        opts = parse_add_tail(argument)
+        if opts is None:
+            raise UsageError("添加参数格式无效，支持 +N / -N [同人] 或 #标签。", "add")
         session = CaptureSession(values)
-        await self.sender.text(
+        if opts.offset != 0:
+            extract = lambda current, sess: self.capture.extract_context_window(
+                current, sess, offset=opts.offset, same_author=opts.same_author
+            )
+            note = f"（连录 {abs(opts.offset) + 1} 条）"
+        else:
+            extract = self.capture.extract
+            note = ""
+        record, reply_text = await self._capture_and_store(
             event,
-            ctx,
-            await self._capture_and_store(event, values, session, self.capture.extract),
+            values,
+            session,
+            extract,
+            note=note,
+            tags=list(opts.tags),
+            source="chat",
         )
+        mode = values.get("add_reply_mode", "compact")
+        if mode == "reaction":
+            target_mid = record.source_message_id or str(
+                raw_reply_data(event).get("id") or ""
+            )
+            if target_mid and await self.sender.react_message(
+                event, target_mid, str(values.get("add_reply_emoji_id") or "76")
+            ):
+                ctx.log_override = f"添加成功（表情确认 #{record.id[:8]}）"
+                return
+        mid = await self.sender.text(event, ctx, reply_text)
+        if mid:
+            await self.storage.link_sent_message(
+                record.group_id,
+                mid,
+                record.id,
+                kind="add_receipt",
+                operator_id=str(event.get_sender_id() or ""),
+            )
 
     async def _capture_and_store(
         self,
@@ -273,10 +364,14 @@ class QuoteOperations:
         extract: Callable[[Any, CaptureSession], Awaitable[QuoteRecord]],
         *,
         note: str = "",
-    ) -> str:
-        """收录并落盘，返回给群里的结果文本；失败时清理本次新写入的媒体。"""
+        tags: list[str] | None = None,
+        source: str = "chat",
+    ) -> tuple[QuoteRecord, str]:
+        """收录并落盘，返回 (记录, 回执文本)；失败时清理本次新写入的媒体。"""
         async with self.media_lock:
-            return await self._capture_locked(event, values, session, extract, note)
+            return await self._capture_locked(
+                event, values, session, extract, note, tags or [], source
+            )
 
     async def _capture_locked(
         self,
@@ -285,10 +380,13 @@ class QuoteOperations:
         session: CaptureSession,
         extract: Callable[[Any, CaptureSession], Awaitable[QuoteRecord]],
         note: str,
-    ) -> str:
+        tags: list[str],
+        source: str,
+    ) -> tuple[QuoteRecord, str]:
         try:
             record = await extract(event, session)
-            # 新收录的转发/回复作者在落盘前完成别名与唯一昵称纠正；旧数据只在读取时纠正。
+            if tags:
+                record.tags = list(dict.fromkeys([*record.tags, *tags]))[:12]
             resolution = await self.members.resolve_records(
                 event, record.group_id, [record], values
             )
@@ -308,22 +406,126 @@ class QuoteOperations:
             if record.type == "message" and record.author
             else "合并转发"
         )
-        warning = (
-            f"；已忽略 {session.ignored_segments} 个不支持的消息段"
-            if session.ignored_segments
-            else ""
+        tag_part = (
+            f"｜标签：{' '.join('#' + t for t in record.tags)}" if record.tags else ""
         )
-        if resolution.incomplete_count:
-            warning += f"\n另有 {resolution.incomplete_count} 个作者身份未能确认。"
-        if record.has_missing_replies():
-            warning += "\n该记录存在无法追溯的引用内容。"
-        return (
-            f"已收录 {author} 的群典{note}，当前共 {total} 条。"
-            f"\n记录 ID：{record.id[:8]}{warning}"
+        reply_warn = missing_reply_warning([record])
+        mode = values.get("add_reply_mode", "compact")
+        if mode == "full":
+            warning = (
+                f"；已忽略 {session.ignored_segments} 个不支持的消息段"
+                if session.ignored_segments
+                else ""
+            )
+            reply_text = (
+                f"已收录 {author} 的群典{note}，当前共 {total} 条。"
+                f"\n记录 ID：{record.id[:8]}{tag_part}{warning}"
+            )
+        else:
+            reply_text = (
+                f"已收录 {author} 的群典{note}，当前共 {total} 条。"
+                f"记录 ID：{record.id[:8]}{tag_part}"
+            )
+        if reply_warn:
+            reply_text = f"{reply_text}\n{reply_warn}"
+        self._emit_record(
+            "quote.added",
+            record,
+            operator_id=str(event.get_sender_id() or ""),
+            source=source,
         )
+        return record, reply_text
+
+    # 引用回执快捷撤回 / 加星 ------------------------------------------
+
+    async def lookup_replied_link(self, event: Any) -> dict[str, Any] | None:
+        group_id = str(event.get_group_id() or "")
+        if not group_id:
+            return None
+        reply_id = str(raw_reply_data(event).get("id") or "")
+        if not reply_id:
+            comp = next(
+                (item for item in event.get_messages() if isinstance(item, Comp.Reply)),
+                None,
+            )
+            reply_id = str(getattr(comp, "id", "") or "")
+        if not reply_id:
+            return None
+        return await self.storage.lookup_sent_message(group_id, reply_id)
+
+    async def undo_by_reply(self, event: Any, ctx: OperationContext) -> None:
+        """引用机器人发出的回执或群典消息直接撤回入典。"""
+        link = await self.lookup_replied_link(event)
+        if link is None:
+            return
+        group_id = str(event.get_group_id())
+        sender_id = str(event.get_sender_id())
+        values = ctx.values
+        is_admin = False
+        with contextlib.suppress(RoleLookupError):
+            is_admin = await self.permissions.allows(event, values, "delete")
+        window = int(values.get("undo_window_seconds", 180))
+        is_recent_owner = (
+            link.get("operator_id") == sender_id
+            and window > 0
+            and time.time() - float(link.get("created_at") or 0) <= window
+        )
+        if not is_admin and not is_recent_owner:
+            await self.sender.text(
+                event, ctx, "已超过收录者快捷撤回时限，请联系管理员删除。"
+            )
+            return
+        record = await self.storage.get(group_id, link["record_id"])
+        if record is None:
+            await self.sender.text(event, ctx, "该群典已被删除。")
+            return
+        soft = int(values.get("trash_retention_days", 14)) > 0
+        async with self.media_lock:
+            deleted, orphans = await self.storage.delete_records(
+                group_id,
+                {record.id},
+                deleted_by=sender_id,
+                source="undo",
+                audit_limit=values["audit_limit"],
+                soft=soft,
+            )
+            await self.delete_files(orphans)
+        if deleted:
+            self._emit_record(
+                "quote.deleted", record, operator_id=sender_id, source="undo"
+            )
+            await self.sender.text(event, ctx, f"已撤回群典 #{record.id[:8]}。")
+
+    async def toggle_star_by_reply(self, event: Any, ctx: OperationContext) -> None:
+        """引用机器人发出的群典或回执切换“典中典”精选标记。"""
+        link = await self.lookup_replied_link(event)
+        if link is None:
+            return
+        group_id = str(event.get_group_id())
+        record = await self.storage.get(group_id, link["record_id"])
+        if record is None:
+            await self.sender.text(event, ctx, "该群典不存在或已删除。")
+            return
+        updated = await self.storage.update_record_meta(
+            group_id, record.id, starred=not record.starred
+        )
+        self._emit_record(
+            "quote.starred",
+            updated,
+            operator_id=str(event.get_sender_id()),
+            source="chat",
+        )
+        msg = (
+            f"已将 #{updated.id[:8]} 加入典中典精选。"
+            if updated.starred
+            else f"已取消 #{updated.id[:8]} 的精选标记。"
+        )
+        await self.sender.text(event, ctx, msg)
+
+    # 表情回应投票 -----------------------------------------------------
 
     async def reaction(self, event: Any, raw: dict[str, Any]) -> None:
-        """成员的表情回应达到阈值时收录该消息；失败只写日志，不打扰群聊。"""
+        """成员的表情回应达到阈值时收录该消息；票数持久化且不阻塞等待聊天锁。"""
         group_id = str(event.get_group_id())
         user_id = str(event.get_sender_id())
         message_id = str(raw.get("message_id") or "")
@@ -335,67 +537,83 @@ class QuoteOperations:
         ):
             return
         allowed = set(values["reaction_capture_emoji_ids"])
-        emojis = {
-            str(item.get("emoji_id"))
-            for item in raw.get("likes") or []
-            if isinstance(item, dict) and item.get("emoji_id") not in (None, "")
-        }
-        if allowed:
-            emojis &= allowed
+        likes = [item for item in (raw.get("likes") or []) if isinstance(item, dict)]
+        emojis: set[str] = set()
+        max_event_count = 0
+        for item in likes:
+            eid = item.get("emoji_id")
+            if eid in (None, ""):
+                continue
+            eid_str = str(eid)
+            if allowed and eid_str not in allowed:
+                continue
+            emojis.add(eid_str)
+            cnt = item.get("count")
+            if isinstance(cnt, int) and cnt > max_event_count:
+                max_event_count = cnt
         if not emojis:
             return
         added = raw.get("is_add", True) is not False
         if added:
             try:
                 if not await self.permissions.allows(event, values, "add"):
+                    self.reactions.note_event(
+                        group_id=group_id,
+                        message_id=message_id,
+                        user_id=user_id,
+                        emojis=emojis,
+                        added=added,
+                        event_count=max_event_count,
+                        outcome="permission_denied",
+                    )
                     return
             except RoleLookupError:
                 return
-        votes = self.reactions.apply(
+        votes = await self.reactions.apply(
             group_id,
             message_id,
             user_id,
             emojis,
             added=added,
             threshold=values["reaction_capture_threshold"],
+            event_count=max_event_count,
+            count_mode=str(values.get("reaction_count_mode", "unique_voters")),
+        )
+        self.reactions.note_event(
+            group_id=group_id,
+            message_id=message_id,
+            user_id=user_id,
+            emojis=emojis,
+            added=added,
+            event_count=max_event_count,
+            outcome=f"triggered({votes})" if votes is not None else "counted",
         )
         if votes is None:
             return
-        for attempt in range(REACTION_RETRIES):
-            if (await self.cooldown.try_enter(group_id, quiet=True)).accepted:
-                break
-            if attempt + 1 < REACTION_RETRIES:
-                await asyncio.sleep(REACTION_RETRY_SECONDS)
-        else:
-            logger.warning("群典：表情投票收录放弃，原因=冷却等待超时")
-            return
         ctx = OperationContext(values)
         try:
-            await self.sender.text(
+            record, reply_text = await self._capture_and_store(
                 event,
-                ctx,
-                await self._capture_and_store(
-                    event,
-                    values,
-                    CaptureSession(values),
-                    lambda current, session: self.capture.extract_message(
-                        current, message_id, session
-                    ),
-                    note=f"（{votes} 人表情回应）",
+                values,
+                CaptureSession(values),
+                lambda current, session: self.capture.extract_message(
+                    current, message_id, session
                 ),
+                note=f"（{votes} 人表情回应）",
+                source="reaction",
             )
+            mid = await self.sender.text(event, ctx, reply_text)
+            if mid:
+                await self.storage.link_sent_message(
+                    group_id, mid, record.id, kind="add_receipt", operator_id=user_id
+                )
             logger.info("群典：表情投票收录成功")
         except DuplicateQuoteError:
             logger.debug("群典：表情投票命中已收录的消息")
-        except Exception as exc:  # noqa: BLE001 - 投票不是用户直接发起的操作，失败不回群。
+        except Exception as exc:  # noqa: BLE001
             logger.warning("群典：表情投票收录失败，原因=%s", error_reason(exc))
-        finally:
-            await self.cooldown.leave(
-                group_id, values["global_cooldown_ms"], sent_message=ctx.sent
-            )
 
     async def _discard_new_media(self, session: CaptureSession) -> None:
-        """收录失败时删除本次新写入、且未被任何记录登记的媒体文件。"""
         if not session.created:
             return
         with contextlib.suppress(Exception):
@@ -409,7 +627,6 @@ class QuoteOperations:
     # 媒体健康 ---------------------------------------------------------
 
     async def media_missing(self, records: list[QuoteRecord]) -> frozenset[str]:
-        """发送前对本次记录做廉价检查（存在且大小一致），并同步数据库缺失标记。"""
         segments = {
             s.sha256: s for r in records for s in r.image_segments() if s.sha256
         }
@@ -434,24 +651,33 @@ class QuoteOperations:
         missing.update(sha for sha in segments if sha not in rows)
         return frozenset(missing)
 
-    # 查询 -------------------------------------------------------------
+    # 多维查询 ---------------------------------------------------------
 
     async def query(
-        self, event: Any, ctx: OperationContext, keyword: str | None = None
+        self,
+        event: Any,
+        ctx: OperationContext,
+        keyword: str | None = None,
+        *,
+        only_starred: bool = False,
+        forced_targets: list[str] | None = None,
     ) -> None:
         values = ctx.values
-        targets = call_input(event).targets
-        if len(targets) > 1:
-            raise UsageError("一次只能指定一名用户。", "query")
+        targets = (
+            forced_targets if forced_targets is not None else self._targets(event, ctx)
+        )
+        if len(targets) > 2:
+            raise UsageError("一次最多指定两名用户。", "query")
         target = targets[0] if targets else None
-        keyword = (keyword or "").strip()
-        if len(keyword) > values["max_query_keyword_chars"]:
+        partner = targets[1] if len(targets) == 2 else None
+        raw_kw = (keyword or "").strip()
+        if len(raw_kw) > values["max_query_keyword_chars"]:
             raise UsageError(
                 f"查询关键词不能超过 {values['max_query_keyword_chars']} 个字符。",
                 "query",
             )
         group_id = str(event.get_group_id())
-        if not target and (prefix := parse_record_id(keyword)):
+        if not target and not only_starred and (prefix := parse_record_id(raw_kw)):
             matches = await self.storage.find_by_prefix(group_id, prefix)
             if len(matches) > 1:
                 await self.sender.text(
@@ -461,29 +687,52 @@ class QuoteOperations:
             if matches:
                 await self._send_by_id(event, ctx, matches[0])
                 return
-            # 没有对应记录时，按普通文字继续搜索。
+        # 提取 #标签（纯 hex ID 已被上方分支保留）。
+        clean_kw, parsed_tags = extract_tags(raw_kw)
+        tag = parsed_tags[0] if parsed_tags else ""
         count = resolve_send_count(values["send_count"], values["random_send_count"])
-        lookup_failed = False
         if target:
             names = await self.members.candidate_names(event, group_id, target, values)
+            p_names = (
+                await self.members.candidate_names(event, group_id, partner, values)
+                if partner
+                else set()
+            )
             ids, broken = await self.storage.candidates(
-                group_id, user_id=target, names=names
+                group_id,
+                user_id=target,
+                partner_id=partner,
+                names=names,
+                partner_names=p_names,
+                tag=tag,
+                only_starred=only_starred,
             )
             resolution = await self.members.resolve_records(
                 event, group_id, await self.storage.load(ids), values
             )
-            lookup_failed = resolution.member_lookup_failed
-            needle = normalize_search(keyword)
-            pool = {
-                record.id: record
-                for record in resolution.records
-                if not self._is_hidden(record, values)
-                and (
-                    needle in normalize_search(record.authored_text(target))
-                    if needle
-                    else record.involves_user(target)
-                )
-            }
+            terms = split_search_terms(clean_kw)
+            pool: dict[str, QuoteRecord] = {}
+            for record in resolution.records:
+                if self._is_hidden(record, values):
+                    continue
+                if partner:
+                    if not record.involves_pair(target, partner):
+                        continue
+                    haystack = normalize_search(
+                        record.searchable_text() + "\n" + record.note
+                    )
+                    if terms and not all(t in haystack for t in terms):
+                        continue
+                else:
+                    if terms:
+                        authored = normalize_search(
+                            record.authored_text(target) + "\n" + record.note
+                        )
+                        if not all(t in authored for t in terms):
+                            continue
+                    elif not record.involves_user(target):
+                        continue
+                pool[record.id] = record
             order = await self._fresh_order(group_id, list(pool), values)
             records, newly_broken = await self._sample_healthy(
                 [pool[item] for item in order], count
@@ -491,13 +740,25 @@ class QuoteOperations:
             broken += newly_broken
         else:
             records, broken = await self._pick_random(
-                event, group_id, values, count, normalize_search(keyword)
+                event,
+                group_id,
+                values,
+                count,
+                needle=clean_kw,
+                tag=tag,
+                only_starred=only_starred,
             )
         if not records:
-            shown = keyword if len(keyword) <= 30 else f"{keyword[:30]}…"
-            if target and keyword:
+            shown = raw_kw if len(raw_kw) <= 30 else f"{raw_kw[:30]}…"
+            if partner:
+                message = "未找到这两位成员共同参与的群典。"
+            elif only_starred:
+                message = "当前群还没有符合条件的典中典精选。"
+            elif tag and not clean_kw:
+                message = f"未找到标签 #{tag} 的可用群典。"
+            elif target and raw_kw:
                 message = f"未找到该用户包含“{shown}”的可用群典。"
-            elif keyword:
+            elif raw_kw:
                 message = f"未找到包含“{shown}”的可用群典。"
             elif broken:
                 message = "暂无可用群典，请联系 Bot 管理员检查存储。"
@@ -507,21 +768,360 @@ class QuoteOperations:
                 message = "当前群还没有群典。"
             await self.sender.text(event, ctx, message)
             return
-        if target and lookup_failed:
-            await self.sender.text(
-                event, ctx, "群成员列表读取失败，本次结果可能不完整。"
-            )
-        if any(
-            record.type == "forward" and record.identity_incomplete
-            for record in records
-        ):
-            await self.sender.text(event, ctx, "部分历史节点的作者身份尚未确认。")
         await self._send_and_mark(event, ctx, records)
+
+    async def lookup_user_query(
+        self, event: Any, ctx: OperationContext, argument: str | None
+    ) -> None:
+        """按昵称/别名查人：/群典 查 <昵称> [关键词]。"""
+        raw = (argument or "").strip()
+        if not raw:
+            raise UsageError("请提供要查询的成员昵称或别名。", "query")
+        name_token, _, rest = raw.partition(" ")
+        group_id = str(event.get_group_id())
+        matches = await self.members.find_by_name(
+            event, group_id, name_token, ctx.values
+        )
+        if not matches:
+            await self.sender.text(
+                event, ctx, f"未找到昵称匹配“{name_token}”的群成员。"
+            )
+            return
+        if len(matches) > 1:
+            preview = "、".join(f"{n}({uid})" for uid, n in matches[:6])
+            await self.sender.text(
+                event,
+                ctx,
+                f"匹配到多名成员：{preview}，请使用更精确的昵称或直接 @ 对方。",
+            )
+            return
+        await self.query(
+            event, ctx, rest.strip() or None, forced_targets=[matches[0][0]]
+        )
+
+    async def search_list(
+        self, event: Any, ctx: OperationContext, keyword: str | None
+    ) -> None:
+        """列出多条匹配摘要与短 ID：/群典 搜 <关键词>。"""
+        needle = (keyword or "").strip()
+        if not needle:
+            raise UsageError("请提供要搜索的关键词。", "query")
+        group_id = str(event.get_group_id())
+        values = ctx.values
+        clean_kw, tags = extract_tags(needle)
+        rows, total = await self.storage.page(
+            group_id,
+            needle=clean_kw,
+            tag=tags[0] if tags else "",
+            healthy=True,
+            page=1,
+            page_size=SEARCH_LIST_LIMIT,
+        )
+        visible = [rec for rec, _ in rows if not self._is_hidden(rec, values)]
+        if not visible:
+            await self.sender.text(event, ctx, f"未找到包含“{needle[:30]}”的群典。")
+            return
+        lines = [f"共找到 {total} 条（显示最新 {len(visible)} 条）："]
+        for idx, rec in enumerate(visible, start=1):
+            who = (
+                rec.author.display_name
+                if rec.type == "message" and rec.author
+                else f"转发×{sum(1 for _ in rec.iter_nodes())}"
+            )
+            star = "★" if rec.starred else ""
+            lines.append(f"{idx}. {star}#{rec.id[:8]} [{who}] {_excerpt(rec, 34)}")
+        lines.append("发送 /群典 #ID 可查看完整记录。")
+        await self.sender.text(event, ctx, "\n".join(lines))
+
+    async def recent(
+        self, event: Any, ctx: OperationContext, argument: str | None
+    ) -> None:
+        """查看最新收录的 N 条（1–5）。"""
+        limit = 1
+        if argument and argument.strip().isdigit():
+            limit = max(1, min(5, int(argument.strip())))
+        group_id = str(event.get_group_id())
+        records = await self.storage.recent_records(
+            group_id, limit=limit, excluded=ctx.values["excluded_author_ids"]
+        )
+        records = [r for r in records if not self._is_hidden(r, ctx.values)]
+        if not records:
+            await self.sender.text(event, ctx, "当前群还没有群典。")
+            return
+        await self.send_records(event, ctx, records)
+
+    async def hot(
+        self, event: Any, ctx: OperationContext, argument: str | None
+    ) -> None:
+        """查看被随机抽到次数最多的热门群典。"""
+        limit = 5
+        if argument and argument.strip().isdigit():
+            limit = max(1, min(10, int(argument.strip())))
+        group_id = str(event.get_group_id())
+        records = await self.storage.hot_records(
+            group_id, limit=limit, excluded=ctx.values["excluded_author_ids"]
+        )
+        records = [r for r in records if not self._is_hidden(r, ctx.values)]
+        if not records:
+            await self.sender.text(event, ctx, "当前群还没有热门播放记录。")
+            return
+        if limit == 1:
+            await self.send_records(event, ctx, records)
+            return
+        lines = ["热门群典排行："]
+        for idx, rec in enumerate(records, start=1):
+            who = rec.author.display_name if rec.author else "合并转发"
+            lines.append(
+                f"{idx}. #{rec.id[:8]}（{rec.send_count} 次）[{who}] {_excerpt(rec, 32)}"
+            )
+        lines.append("发送 /群典 #ID 可直接播放。")
+        await self.sender.text(event, ctx, "\n".join(lines))
+
+    async def render_chat_card(
+        self, event: Any, ctx: OperationContext, argument: str | None
+    ) -> None:
+        """将指定记录按图片卡片/聊天长图形式发送：/群典 图 #ID。"""
+        prefix = parse_record_id(argument)
+        if not prefix:
+            raise UsageError("请提供 #记录ID，例如 /群典 图 #abcd1234。", "query")
+        group_id = str(event.get_group_id())
+        matches = await self.storage.find_by_prefix(group_id, prefix)
+        if not matches:
+            await self.sender.text(event, ctx, "未找到对应的群典记录。")
+            return
+        if len(matches) > 1:
+            await self.sender.text(event, ctx, "匹配到多条记录，请提供更长的记录 ID。")
+            return
+        record = matches[0]
+        if self._is_hidden(record, ctx.values):
+            await self.sender.text(event, ctx, "这条群典涉及禁止收录的用户，无法发送。")
+            return
+        await self.members.refresh_names(event, group_id, [record])
+        if record.type == "message":
+            await self._send_card(event, ctx, record)
+            return
+        path: str | None = None
+        try:
+            path = await self.cards.chat_card_path(record, ctx.values)
+            mid = await self.sender.chain(event, ctx, [Comp.Image.fromFileSystem(path)])
+            if mid:
+                await self.storage.link_sent_message(
+                    group_id, mid, record.id, kind="quote"
+                )
+        finally:
+            if path:
+                with contextlib.suppress(OSError):
+                    Path(path).unlink(missing_ok=True)
+
+    # 猜猜看（谁说的） -------------------------------------------------
+
+    async def start_guess(self, event: Any, ctx: OperationContext) -> None:
+        values = ctx.values
+        if not values.get("guess_game_enabled", True):
+            await self.sender.text(event, ctx, "当前群未启用群典猜猜看。")
+            return
+        group_id = str(event.get_group_id())
+        if self.guess_game.has_active(group_id):
+            await self.sender.text(
+                event,
+                ctx,
+                "当前群正在进行一局猜猜看，请直接 @ 成员或回复昵称抢答（发“提示”可获得线索）。",
+            )
+            return
+        ids, _ = await self.storage.candidates(
+            group_id, excluded=values["excluded_author_ids"]
+        )
+        if not ids:
+            await self.sender.text(event, ctx, "当前群还没有可用于猜猜看的群典。")
+            return
+        sample_ids = random.sample(ids, min(len(ids), 40))
+        loaded = await self.storage.load(sample_ids)
+        eligible = [
+            rec
+            for rec in loaded
+            if rec.type == "message"
+            and rec.author
+            and rec.author.user_id
+            and not self._is_hidden(rec, values)
+            and len(rec.searchable_text().strip()) >= 4
+        ]
+        if not eligible:
+            await self.sender.text(event, ctx, "没有找到足够有辨识度的单人文字群典。")
+            return
+        chosen = random.choice(eligible)
+        assert chosen.author is not None and chosen.author.user_id is not None
+        await self.members.refresh_names(event, group_id, [chosen])
+        answer_id = chosen.author.user_id
+        answer_name = chosen.author.display_name
+        candidate_names = await self.members.candidate_names(
+            event, group_id, answer_id, values
+        )
+        candidate_names.add(answer_name)
+        timeout_s = int(values.get("guess_timeout_seconds", 30))
+
+        async def on_timeout(session: GuessSession) -> None:
+            tctx = OperationContext(session.values)
+            with contextlib.suppress(Exception):
+                await self.sender.text(
+                    session.event,
+                    tctx,
+                    f"时间到！无人猜中，这句群典的作者是【{session.answer_name}】（#{session.record.id[:8]}）。",
+                )
+
+        self.guess_game.start(
+            group_id=group_id,
+            record=chosen,
+            answer_id=answer_id,
+            answer_name=answer_name,
+            candidate_names=candidate_names,
+            timeout_seconds=timeout_s,
+            event=event,
+            values=values,
+            on_timeout=on_timeout,
+        )
+        paths: list[str] = []
+        try:
+            paths = await self.cards.card_paths(chosen, values, anonymous=True)
+            await self.sender.chain(
+                event,
+                ctx,
+                [
+                    Comp.Plain(
+                        f"猜猜这句话是谁说的？（限时 {timeout_s} 秒，直接 @ 成员或回复昵称抢答，发送“提示”看线索）"
+                    ),
+                    *[Comp.Image.fromFileSystem(p) for p in paths],
+                ],
+            )
+        except Exception:  # noqa: BLE001 - 渲染失败降级为纯文本出题。
+            await self.sender.text(
+                event,
+                ctx,
+                f"猜猜这句话是谁说的？（限时 {timeout_s} 秒，直接 @ 成员或发昵称抢答）\n“{chosen.searchable_text().strip()[:200]}”",
+            )
+        finally:
+            for p in paths:
+                with contextlib.suppress(OSError):
+                    Path(p).unlink(missing_ok=True)
+
+    async def handle_guess_message(self, event: Any, call: CallInput) -> bool:
+        """若当前群有进行中的猜猜看，检测发言是否为抢答或提示请求；消费返回 True。"""
+        group_id = str(event.get_group_id() or "")
+        if not group_id or not self.guess_game.has_active(group_id):
+            return False
+        sender_id = str(event.get_sender_id() or "")
+        status, session, score = await self.guess_game.check_guess(
+            group_id, sender_id, text=call.text, targets=call.targets
+        )
+        if status == "none" or session is None:
+            return False
+        ctx = OperationContext(session.values)
+        if status == "hint":
+            shown, _ = display_record_time(
+                session.record.source_sent_at, session.record.recorded_at, "%Y年%m月"
+            )
+            clue = f"线索：作者名字共 {len(session.answer_name)} 个字"
+            if shown:
+                clue += f"，发言于 {shown}"
+            await self.sender.text(event, ctx, clue + "。")
+            return True
+        if status == "correct" and score is not None:
+            guesser = event.get_sender_name() or sender_id
+            await self.sender.text(
+                event,
+                ctx,
+                f"恭喜 {guesser} 猜中！作者正是【{session.answer_name}】（#{session.record.id[:8]}）\n"
+                f"当前战绩：猜中 {score['correct']} 次｜连胜 {score['streak']} 局（最高 {score['best_streak']}）",
+            )
+            return True
+        return False
+
+    async def guess_rank(self, event: Any, ctx: OperationContext) -> None:
+        group_id = str(event.get_group_id())
+        rows = await self.storage.guess_ranking(group_id, limit=10)
+        if not rows:
+            await self.sender.text(
+                event, ctx, "当前群还没有猜猜看战绩，发送 /群典 猜猜 来一局吧。"
+            )
+            return
+        lines = ["鉴典大师排行："]
+        for idx, row in enumerate(rows, start=1):
+            uid = row["user_id"]
+            name = (await self.members.profile(event, group_id, uid)).name or uid
+            lines.append(
+                f"{idx}. {name}：猜中 {row['correct']} / {row['played']} 次（最高连胜 {row['best_streak']}）"
+            )
+        await self.sender.text(event, ctx, "\n".join(lines))
+
+    # 月度典报 ---------------------------------------------------------
+
+    async def report(
+        self, event: Any, ctx: OperationContext, argument: str | None = None
+    ) -> None:
+        group_id = str(event.get_group_id())
+        values = ctx.values
+        targets = self._targets(event, ctx)
+        target = targets[0] if targets else None
+        raw_month = (argument or "").strip()
+        if raw_month and not re.fullmatch(r"\d{4}-\d{2}", raw_month):
+            raise UsageError("月份格式应为 YYYY-MM，例如 /群典 月报 2026-11。", "info")
+        month = raw_month or datetime.now().astimezone().strftime("%Y-%m")
+        await self._send_month_report(event, ctx, group_id, values, month, target)
+
+    async def _send_month_report(
+        self,
+        event: Any,
+        ctx: OperationContext,
+        group_id: str,
+        values: dict[str, Any],
+        month: str,
+        target: str | None = None,
+    ) -> None:
+        records = await self.storage.group_records(group_id)
+        await self.members.resolve_in_place(event, group_id, records, values)
+        visible = [r for r in records if not self._is_hidden(r, values)]
+        names: dict[str, str] = {}
+        with contextlib.suppress(Exception):
+            directory = await self.members.directory(event, group_id)
+            names.update(directory.display_by_id)
+        target_name = (
+            names.get(target)
+            or (await self.members.profile(event, group_id, target)).name
+            or target
+            if target
+            else ""
+        )
+        data = build_report_data(
+            visible, names, month=month, target_user=target, target_name=target_name
+        )
+        if data["total"] == 0:
+            await self.sender.text(event, ctx, f"{month} 暂无收录记录。")
+            return
+        path: str | None = None
+        try:
+            path = await self.cards.report_card_path(data, values)
+            await self.sender.chain(event, ctx, [Comp.Image.fromFileSystem(path)])
+        except Exception as exc:  # noqa: BLE001 - 渲染失败退回简洁文字月报。
+            logger.warning(
+                "群典：月报卡片渲染失败，降级为文字；原因=%s", error_reason(exc)
+            )
+            top = (
+                "、".join(f"{i['name']}({i['count']})" for i in data["top_authors"][:3])
+                or "无"
+            )
+            await self.sender.text(
+                event,
+                ctx,
+                f"{month} 群典月报\n本期收录：{data['total']} 条（普通 {data['messages']} / 转发 {data['forwards']} / 精选 {data['starred']}）\n"
+                f"上典前三：{top}\n活跃高峰：{data['peak_hour']}:00",
+            )
+        finally:
+            if path:
+                with contextlib.suppress(OSError):
+                    Path(path).unlink(missing_ok=True)
 
     async def _send_by_id(
         self, event: Any, ctx: OperationContext, record: QuoteRecord
     ) -> None:
-        """发送用户指定的记录；媒体缺失时由发送链路用占位文字代替。"""
         resolution = await self.members.resolve_records(
             event, record.group_id, [record], ctx.values
         )
@@ -533,19 +1133,21 @@ class QuoteOperations:
     async def _send_and_mark(
         self, event: Any, ctx: OperationContext, records: list[QuoteRecord]
     ) -> None:
-        """发送并登记发送历史，供下一次随机抽取避开。"""
         if not await self.send_records(event, ctx, records):
             return
+        group_id = str(event.get_group_id())
+        if len(records) == 1 and ctx.sent_message_ids:
+            with contextlib.suppress(Exception):
+                await self.storage.link_sent_message(
+                    group_id, ctx.sent_message_ids[-1], records[0].id, kind="quote"
+                )
         try:
-            await self.storage.mark_sent(
-                str(event.get_group_id()), [record.id for record in records]
-            )
+            await self.storage.mark_sent(group_id, [record.id for record in records])
         except StorageError as exc:
             logger.warning("群典：发送历史写入失败，原因=%s", error_reason(exc))
 
     @staticmethod
     def _is_hidden(record: QuoteRecord, values: dict[str, Any]) -> bool:
-        """禁止收录的用户参与过的记录不再发送；存档保留，移出名单后恢复。"""
         excluded = set(values["excluded_author_ids"])
         return bool(excluded) and any(
             author.user_id in excluded for author in record.iter_authors()
@@ -554,10 +1156,6 @@ class QuoteOperations:
     async def _fresh_order(
         self, group_id: str, ids: list[str], values: dict[str, Any]
     ) -> list[str]:
-        """随机排序，最近发送过的排到最后。
-
-        避开的数量不超过候选的一半，所以小群也能轮换，而不会变成固定顺序。
-        """
         order = random.sample(ids, len(ids))
         limit = min(values["anti_repeat_window"], len(ids) // 2)
         if limit <= 0:
@@ -575,10 +1173,15 @@ class QuoteOperations:
         values: dict[str, Any],
         count: int,
         needle: str = "",
+        tag: str = "",
+        only_starred: bool = False,
     ) -> tuple[list[QuoteRecord], int]:
-        """全群随机抽取（可限定正文子串）；只加载需要的批次，不读整群。"""
         ids, broken = await self.storage.candidates(
-            group_id, needle=needle, excluded=values["excluded_author_ids"]
+            group_id,
+            needle=needle,
+            tag=tag,
+            only_starred=only_starred,
+            excluded=values["excluded_author_ids"],
         )
         order = await self._fresh_order(group_id, ids, values)
         step = max(count, RANDOM_BATCH)
@@ -607,10 +1210,6 @@ class QuoteOperations:
     async def _sample_healthy(
         self, pool: list[QuoteRecord], count: int
     ) -> tuple[list[QuoteRecord], int]:
-        """按给定顺序抽取；记录的媒体已缺失则跳过并标记，再继续抽取。
-
-        返回选中记录与本次新发现的缺失记录数。
-        """
         chosen: list[QuoteRecord] = []
         broken = 0
         for record in pool:
@@ -623,7 +1222,6 @@ class QuoteOperations:
         return chosen, broken
 
     async def poke(self, event: Any, ctx: OperationContext) -> None:
-        """戳一戳使用独立的发送配置快照，不影响普通查询。"""
         values = dict(ctx.values)
         values.update(
             send_count=values["poke_send_count"],
@@ -660,22 +1258,54 @@ class QuoteOperations:
                 ):
                     return False
             return True
+        max_chat_card = int(values.get("forward_card_max_nodes", 0))
+        render_native = bool(values.get("card_render_native", True))
         for record in records:
             if record.type == "forward":
+                node_cnt = sum(1 for _ in record.iter_nodes())
+                if (
+                    not preview
+                    and max_chat_card > 0
+                    and node_cnt <= max_chat_card
+                    and await self._try_send_chat_card(event, ctx, record)
+                ):
+                    continue
                 if not await self._send_forward(event, ctx, [record], replay=True):
                     return False
                 continue
-            if warning := missing_reply_warning([record]):
+            if values["forward_hint_nodes"] and (
+                warning := missing_reply_warning([record])
+            ):
                 await self.sender.text(event, ctx, warning)
             if (
                 not preview
                 and values["send_mode"] == "card"
-                and not record.has_native_segments()
+                and (render_native or not record.has_native_segments())
             ):
                 await self._send_card(event, ctx, record)
             else:
                 await self.sender.record_chain(event, ctx, record)
         return True
+
+    async def _try_send_chat_card(
+        self, event: Any, ctx: OperationContext, record: QuoteRecord
+    ) -> bool:
+        path: str | None = None
+        try:
+            path = await self.cards.chat_card_path(record, ctx.values)
+            await self.sender.chain(event, ctx, [Comp.Image.fromFileSystem(path)])
+            return True
+        except AmbiguousSendError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "群典：短转发长图失败，退回合并转发；原因=%s", error_reason(exc)
+            )
+            return False
+        finally:
+            if path:
+                with contextlib.suppress(OSError):
+                    Path(path).unlink(missing_ok=True)
 
     async def _send_forward(
         self,
@@ -688,8 +1318,12 @@ class QuoteOperations:
         return await self.sender.forward(
             event,
             ctx,
-            lambda options: self.builder.forward(
-                records, options, replay=replay, hints=ctx.values["forward_hint_nodes"]
+            lambda options, media_cache: self.builder.forward(
+                records,
+                options,
+                replay=replay,
+                hints=ctx.values["forward_hint_nodes"],
+                media_cache=media_cache,
             ),
             depth=max((record.forward_depth() for record in records), default=1),
             has_replies=any(record.has_replies() for record in records),
@@ -708,7 +1342,7 @@ class QuoteOperations:
             )
         except AmbiguousSendError:
             raise
-        except Exception as exc:  # noqa: BLE001 - 渲染服务异常类型不稳定，降级为文字。
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "群典：卡片生成失败，准备降级；记录=%s，原因=%s",
                 record.id,
@@ -725,19 +1359,40 @@ class QuoteOperations:
     # 爆典 -------------------------------------------------------------
 
     async def burst(
-        self, event: Any, ctx: OperationContext, page_value: str | None
+        self, event: Any, ctx: OperationContext, argument: str | None
     ) -> None:
         values = ctx.values
-        targets = call_input(event).targets
-        if len(targets) != 1:
-            raise UsageError(
-                "爆典需要指定一名用户。"
-                if not targets
-                else "爆典一次只能指定一名用户。",
-                "burst",
-            )
-        target = targets[0]
+        targets = self._targets(event, ctx)
         group_id = str(event.get_group_id())
+        page_value = (argument or "").strip() or None
+        if len(targets) > 1:
+            raise UsageError("爆典一次只能指定一名用户。", "burst")
+        if len(targets) == 1:
+            target = targets[0]
+        else:
+            # 未 @ 时支持按昵称/别名爆典，如 “爆典 彻夜 [页码]”。
+            if not page_value:
+                raise UsageError("爆典需要指定一名用户。", "burst")
+            parts = page_value.split()
+            if len(parts) >= 2 and parts[-1].isdigit():
+                name_query = " ".join(parts[:-1])
+                page_value = parts[-1]
+            else:
+                name_query = page_value
+                page_value = None
+            matches = await self.members.find_by_name(
+                event, group_id, name_query, values
+            )
+            if not matches:
+                raise UsageError(f"未找到昵称匹配“{name_query}”的群成员。", "burst")
+            if len(matches) > 1:
+                preview = "、".join(f"{n}({uid})" for uid, n in matches[:6])
+                await self.sender.text(
+                    event, ctx, f"匹配到多名成员：{preview}，请直接 @ 对方。"
+                )
+                return
+            target = matches[0][0]
+
         names = await self.members.candidate_names(event, group_id, target, values)
         ids, _ = await self.storage.candidates(
             group_id, user_id=target, names=names, include_broken=True
@@ -752,7 +1407,11 @@ class QuoteOperations:
         ]
         records = [record for record in involved if record.has_content()]
         skipped = len(involved) - len(records)
-        records.sort(key=lambda record: record.recorded_at)
+        reverse = values.get("burst_sort_order", "desc") == "desc"
+        records.sort(
+            key=lambda record: record.source_sent_at or record.recorded_at,
+            reverse=reverse,
+        )
         if not records:
             await self.sender.text(
                 event,
@@ -762,24 +1421,17 @@ class QuoteOperations:
                 else "未找到该用户的群典记录。",
             )
             return
-        if resolution.member_lookup_failed:
-            await self.sender.text(
-                event, ctx, "群成员列表读取失败，本次结果可能不完整。"
-            )
         page_size = values["burst_page_size"]
         pages = math.ceil(len(records) / page_size)
-        if page_value is None and len(records) > page_size:
-            raise UsageError(
-                f"当前记录数量大于 {page_size} 条，将分页发送。当前共有 {pages} 页，"
-                "请指定要获取的页码。",
-                "burst",
-            )
-        try:
-            page = int(page_value) if page_value is not None else 1
-        except (TypeError, ValueError):
-            page = 0
-        if not 1 <= page <= pages:
-            raise UsageError(f"页码无效，有效范围为 1 到 {pages}。", "burst")
+        if page_value is None:
+            page = 1
+        else:
+            try:
+                page = int(page_value)
+            except (TypeError, ValueError):
+                page = 0
+            if not 1 <= page <= pages:
+                raise UsageError(f"页码无效，有效范围为 1 到 {pages}。", "burst")
         selected = records[(page - 1) * page_size : page * page_size]
         await self.members.refresh_names(event, group_id, selected)
         ctx.missing = await self.media_missing(selected)
@@ -791,12 +1443,15 @@ class QuoteOperations:
             skipped=skipped,
             identity_incomplete=any(record.identity_incomplete for record in selected),
         )
-        # 爆典自身会再包一层合集，因此按最终节点树深度预检。
         await self.sender.forward(
             event,
             ctx,
-            lambda options: self.builder.burst(
-                selected, header, options, hints=values["forward_hint_nodes"]
+            lambda options, media_cache: self.builder.burst(
+                selected,
+                header,
+                options,
+                hints=values["forward_hint_nodes"],
+                media_cache=media_cache,
             ),
             depth=max(
                 record.forward_depth() + 1 if record.type == "forward" else 1
@@ -812,7 +1467,6 @@ class QuoteOperations:
     async def _target_name(
         self, event: Any, group_id: str, target: str, records: list[QuoteRecord]
     ) -> str:
-        """当前群名片优先，失败时取最近一次存档昵称。"""
         if name := (await self.members.profile(event, group_id, target)).name:
             return name
         for record in reversed(records):
@@ -830,7 +1484,7 @@ class QuoteOperations:
     # 统计与帮助 -------------------------------------------------------
 
     async def info(self, event: Any, ctx: OperationContext) -> None:
-        targets = call_input(event).targets
+        targets = self._targets(event, ctx)
         if len(targets) > 1:
             raise UsageError("一次只能指定一名用户。", "info")
         if targets:
@@ -847,6 +1501,7 @@ class QuoteOperations:
                     f"合并转发：{info['forwards']}",
                     f"含图片记录：{info['with_images']}",
                     f"异常记录：{info['broken']}",
+                    f"典中典精选：{info['starred']}",
                     f"图片占用：{format_bytes(info['image_bytes'])}",
                     f"最早收录：{local_time(info['earliest']) or '无'}",
                     f"最近收录：{local_time(info['latest']) or '无'}",
@@ -855,7 +1510,6 @@ class QuoteOperations:
         )
 
     async def _insights(self, event: Any, group_id: str, values: dict[str, Any]) -> Any:
-        """排行与个人统计共用：纠正作者身份、去掉被隐藏的记录后再统计。"""
         records = await self.storage.group_records(group_id)
         await self.members.resolve_in_place(event, group_id, records, values)
 
@@ -867,7 +1521,6 @@ class QuoteOperations:
         return await asyncio.to_thread(run)
 
     async def rank(self, event: Any, ctx: OperationContext) -> None:
-        """当前群的参与排行与收录排行。"""
         group_id = str(event.get_group_id())
         insights = await self._insights(event, group_id, ctx.values)
         if not insights.total:
@@ -893,7 +1546,6 @@ class QuoteOperations:
     # 定时推送 ---------------------------------------------------------
 
     async def push_daily(self, event: Any, values: dict[str, Any]) -> None:
-        """每日一典：没有可用记录时不发送。"""
         group_id = str(event.get_group_id())
         records, _ = await self._pick_random(event, group_id, values, 1)
         if not records:
@@ -905,7 +1557,6 @@ class QuoteOperations:
     async def push_on_this_day(
         self, event: Any, values: dict[str, Any], now: datetime
     ) -> None:
-        """那年今日：往年同月同日收录的记录；当天没有时不发送。"""
         group_id = str(event.get_group_id())
         month_day = now.strftime("%m-%d")
         year = now.strftime("%Y")
@@ -937,8 +1588,46 @@ class QuoteOperations:
         await self.sender.text(event, ctx, f"那年今日（{now.month} 月 {now.day} 日）")
         await self.send_records(event, ctx, records)
 
+    async def push_throwback(
+        self, event: Any, values: dict[str, Any], now: datetime
+    ) -> None:
+        """随机考古：抽取早于 throwback_min_days 天的历史记录回顾。"""
+        group_id = str(event.get_group_id())
+        min_days = int(values.get("throwback_min_days", 30))
+        cutoff = (now - timedelta(days=min_days)).strftime("%Y-%m-%d")
+        ids = [
+            record_id
+            for record_id, recorded_at in await self.storage.dated_candidates(
+                group_id, values["excluded_author_ids"]
+            )
+            if (stamp := local_time(recorded_at, "%Y-%m-%d")) and stamp <= cutoff
+        ]
+        if not ids:
+            return
+        order = await self._fresh_order(group_id, ids, values)
+        resolution = await self.members.resolve_records(
+            event, group_id, await self.storage.load(order[:10]), values
+        )
+        visible = [r for r in resolution.records if not self._is_hidden(r, values)]
+        records, _ = await self._sample_healthy(visible, 1)
+        if not records:
+            return
+        ctx = OperationContext(values)
+        await self.sender.text(event, ctx, "群典考古回顾")
+        await self._send_and_mark(event, ctx, records)
+
+    async def push_monthly_report(
+        self, event: Any, values: dict[str, Any], now: datetime
+    ) -> None:
+        """每月 1 日自动推送上月群典月报。"""
+        prev_last = now.replace(day=1) - timedelta(days=1)
+        month = prev_last.strftime("%Y-%m")
+        ctx = OperationContext(values)
+        await self._send_month_report(
+            event, ctx, str(event.get_group_id()), values, month
+        )
+
     async def help(self, event: Any, ctx: OperationContext) -> None:
-        """发送当前群配置渲染后的总帮助。"""
         values = ctx.values
         if not values["help_enabled"]:
             await self.sender.text(event, ctx, "群典帮助功能未启用。")
@@ -953,7 +1642,6 @@ class QuoteOperations:
     async def _send_help_card(
         self, event: Any, ctx: OperationContext, overview: str
     ) -> bool:
-        """发送帮助卡片；渲染失败返回 False 由调用方改发文字，结果未知时不再补发。"""
         path: str | None = None
         try:
             path = await self.cards.help_card_path(overview, ctx.values)
@@ -961,7 +1649,7 @@ class QuoteOperations:
             return True
         except AmbiguousSendError:
             raise
-        except Exception as exc:  # noqa: BLE001 - 渲染服务异常类型不稳定，降级为文字。
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "群典：帮助卡片生成失败，改为文字发送；原因=%s", error_reason(exc)
             )
@@ -1004,7 +1692,6 @@ class QuoteOperations:
             return
         header = f"以下 {len(matches)} 条群典将被删除："
         if len(matches) > 1:
-            # 命中多条时给出 ID，便于改用 /删除群典 #ID 只删其中一条。
             ids = "、".join(record.id[:8] for record in matches)
             header += f"\n记录 ID：{ids}"
         await self.sender.text(event, ctx, header)
@@ -1029,6 +1716,8 @@ class QuoteOperations:
         if not pending or pending.expires_at < time.monotonic():
             await self.sender.text(event, ctx, "没有有效的待确认删除操作。")
             return
+        soft = int(ctx.values.get("trash_retention_days", 14)) > 0
+        loaded = await self.storage.load(list(pending.record_hashes))
         async with self.media_lock:
             deleted, orphans = await self.storage.delete_records(
                 key[0],
@@ -1037,8 +1726,13 @@ class QuoteOperations:
                 source="command",
                 expected_hashes=pending.record_hashes,
                 audit_limit=ctx.values["audit_limit"],
+                soft=soft,
             )
             await self.delete_files(orphans)
+        for rec in loaded:
+            self._emit_record(
+                "quote.deleted", rec, operator_id=key[1], source="command"
+            )
         await self.sender.text(event, ctx, f"已删除 {deleted} 条群典。")
 
     async def delete_files(self, orphans: list[tuple[str, str]]) -> None:
