@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN" class="theme-{{ theme }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width={{ width }}">
+<style>
+:root {
+  --bg: #f4f2ec;
+  --card: #ffffff;
+  --ink: #1e2028;
+  --soft: #686c78;
+  --accent: #4a5bd4;
+  --accent-soft: rgba(74, 91, 212, .10);
+  --rule: rgba(30, 32, 40, .12);
+}
+.theme-dark {
+  --bg: #14161c;
+  --card: #1d2029;
+  --ink: #eceef4;
+  --soft: #9aa0b0;
+  --accent: #7b88ef;
+  --accent-soft: rgba(123, 136, 239, .15);
+  --rule: rgba(236, 238, 244, .12);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: {{ width }}px; background: var(--bg); color: var(--ink); font-family: "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", sans-serif; }
+html { font-size: calc({{ width }}px / 40); }
+.page { padding: 2.2rem 2.4rem; }
+.head { display: flex; justify-content: space-between; align-items: flex-end; padding-bottom: 1.1rem; border-bottom: 1px solid var(--rule); }
+.head h1 { font-size: 1.75rem; font-weight: 700; letter-spacing: .04em; }
+.head p { margin-top: .3rem; font-size: .8rem; color: var(--soft); }
+.pill { padding: .28rem .8rem; border-radius: 999px; background: var(--accent-soft); color: var(--accent); font-size: .75rem; font-weight: 700; }
+.kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: .8rem; margin-top: 1.2rem; }
+.kpi { padding: .95rem 1.05rem; border-radius: .7rem; background: var(--card); border: 1px solid var(--rule); }
+.kpi label { display: block; font-size: .72rem; color: var(--soft); }
+.kpi strong { display: block; margin-top: .25rem; font-size: 1.45rem; font-weight: 700; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1rem; margin-top: 1.1rem; }
+.box { padding: 1.1rem 1.2rem; border-radius: .75rem; background: var(--card); border: 1px solid var(--rule); }
+.box h2 { font-size: .92rem; font-weight: 700; margin-bottom: .75rem; color: var(--accent); }
+.rank { list-style: none; display: flex; flex-direction: column; gap: .5rem; }
+.rank li { display: flex; justify-content: space-between; font-size: .84rem; border-bottom: 1px dashed var(--rule); padding-bottom: .35rem; }
+.rank li:last-child { border-bottom: none; padding-bottom: 0; }
+.bars { display: flex; align-items: flex-end; gap: .18rem; height: 5.5rem; margin-top: .4rem; }
+.bar { flex: 1; background: var(--accent-soft); border-radius: .15rem .15rem 0 0; position: relative; }
+.bar.peak { background: var(--accent); }
+.bar-labels { display: flex; justify-content: space-between; font-size: .65rem; color: var(--soft); margin-top: .3rem; }
+.excerpt { margin-top: 1.1rem; padding: 1rem 1.2rem; border-radius: .75rem; background: var(--card); border-left: .25rem solid var(--accent); border-top: 1px solid var(--rule); border-right: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.excerpt h2 { font-size: .84rem; color: var(--accent); margin-bottom: .45rem; }
+.excerpt p { font-size: .88rem; line-height: 1.65; color: var(--ink); white-space: pre-wrap; }
+.excerpt .by { margin-top: .45rem; font-size: .74rem; color: var(--soft); text-align: right; }
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="head">
+    <div>
+      <h1>{{ title }}</h1>
+      <p>{{ subtitle }}</p>
+    </div>
+    <span class="pill">群典月报</span>
+  </header>
+  <section class="kpis">
+    <div class="kpi"><label>本期收录</label><strong>{{ total }}</strong></div>
+    <div class="kpi"><label>普通金句</label><strong>{{ messages }}</strong></div>
+    <div class="kpi"><label>合并转发</label><strong>{{ forwards }}</strong></div>
+    <div class="kpi"><label>含图 / 精选</label><strong>{{ with_images }} / {{ starred }}</strong></div>
+  </section>
+  <section class="grid">
+    <div class="box">
+      <h2>上典排行</h2>
+      <ul class="rank">
+        {% for item in top_authors %}<li><span>{{ loop.index }}. {{ item.name }}</span><b>{{ item.count }} 条</b></li>{% else %}<li><span>暂无记录</span><b>—</b></li>{% endfor %}
+      </ul>
+    </div>
+    <div class="box">
+      <h2>最勤快收录者</h2>
+      <ul class="rank">
+        {% for item in top_recorders %}<li><span>{{ loop.index }}. {{ item.name }}</span><b>{{ item.count }} 条</b></li>{% else %}<li><span>暂无记录</span><b>—</b></li>{% endfor %}
+      </ul>
+    </div>
+  </section>
+  <section class="box" style="margin-top:1.1rem;">
+    <h2>24 小时收录活跃时段（高峰 {{ peak_hour }}:00）</h2>
+    <div class="bars">
+      {% for h in hours %}<div class="bar{% if h.peak %} peak{% endif %}" style="height:{{ h.pct }}%"></div>{% endfor %}
+    </div>
+    <div class="bar-labels"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>23:00</span></div>
+  </section>
+  {% if longest %}
+  <section class="excerpt">
+    <h2>本期最长逆天发言（{{ longest.length }} 字）</h2>
+    <p>{{ longest.text }}</p>
+    <div class="by">—— {{ longest.author }}</div>
+  </section>
+  {% endif %}
+</div>
+</body>
+</html>
