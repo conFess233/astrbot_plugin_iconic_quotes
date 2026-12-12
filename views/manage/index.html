@@ -48,15 +48,19 @@
         <div id="records-layout" class="layout">
           <div class="main">
             <form id="filters" class="card card-pad filters" role="search">
-              <label class="field search-field">搜索<input id="search" class="input" type="search" placeholder="正文、备注、标签、昵称、QQ 或 ID（空格多词）" /></label>
-              <button id="filter-toggle" class="btn btn-ghost filter-toggle" type="button" aria-expanded="false" aria-controls="filters">筛选</button>
-              <label class="field filter-extra">作者<select id="filter-author" class="input"><option value="">全部作者</option></select></label>
-              <label class="field filter-extra">标签<select id="filter-tag" class="input"><option value="">全部标签</option></select></label>
-              <label class="field filter-extra">类型<select id="filter-type" class="input"><option value="">全部</option><option value="message">普通消息</option><option value="forward">合并转发</option></select></label>
-              <label class="field filter-extra">图片<select id="filter-image" class="input"><option value="">不限</option><option value="true">包含图片</option><option value="false">不含图片</option></select></label>
-              <label class="field filter-extra">状态<select id="filter-health" class="input"><option value="">不限</option><option value="healthy">正常</option><option value="broken">缺少媒体</option><option value="starred">典中典精选</option></select></label>
-              <label class="field filter-extra">排序<select id="filter-sort" class="input"><option value="recent">最新收录</option><option value="oldest">最早收录</option><option value="source">原发表时间</option><option value="hot">热度优先</option></select></label>
-              <button id="query" class="btn btn-primary" type="submit" data-i="search">查询</button>
+              <div class="filter-bar">
+                <label class="field search-field">搜索<input id="search" class="input" type="search" placeholder="正文、备注、标签、昵称、QQ 或 ID（空格多词）" /></label>
+                <button id="filter-toggle" class="btn btn-ghost filter-toggle" type="button" aria-expanded="false" aria-controls="filter-grid">筛选</button>
+                <button id="query" class="btn btn-primary" type="submit" data-i="search">查询</button>
+              </div>
+              <div id="filter-grid" class="filter-grid">
+                <label class="field">作者<select id="filter-author" class="input"><option value="">全部作者</option></select></label>
+                <label class="field">标签<select id="filter-tag" class="input"><option value="">全部标签</option></select></label>
+                <label class="field">类型<select id="filter-type" class="input"><option value="">全部</option><option value="message">普通消息</option><option value="forward">合并转发</option></select></label>
+                <label class="field">图片<select id="filter-image" class="input"><option value="">不限</option><option value="true">包含图片</option><option value="false">不含图片</option></select></label>
+                <label class="field">状态<select id="filter-health" class="input"><option value="">不限</option><option value="healthy">正常</option><option value="broken">缺少媒体</option><option value="starred">典中典精选</option></select></label>
+                <label class="field">排序<select id="filter-sort" class="input"><option value="recent">最新收录</option><option value="oldest">最早收录</option><option value="source">原发表时间</option><option value="hot">热度优先</option></select></label>
+              </div>
             </form>
             <section class="card table-card">
               <div class="table-tools">

@@ -1166,19 +1166,53 @@ class QuoteStorage:
 
         return await self._run(run)
 
-    async def group_authors(self, group_id: str) -> list[dict[str, str]]:
-        """当前群已有记录的参与作者列表，供管理页筛选下拉框。"""
+    async def group_authors(self, group_id: str) -> list[dict[str, Any]]:
+        """当前群已有记录的参与作者列表（含最近昵称与计数），供管理页筛选下拉框。"""
 
-        def run() -> list[dict[str, str]]:
+        def run() -> list[dict[str, Any]]:
             with self._read() as db:
                 rows = db.execute(
-                    "SELECT p.user_id, COUNT(DISTINCT p.record_id) AS cnt"
+                    "SELECT p.user_id, COUNT(DISTINCT p.record_id) AS cnt,"
+                    " MAX(r.recorded_at) AS latest_at"
                     " FROM record_participants p JOIN records r ON r.id = p.record_id"
                     " WHERE r.group_id = ? AND r.deleted_at IS NULL AND p.involved = 1"
-                    " GROUP BY p.user_id ORDER BY cnt DESC LIMIT 100",
+                    " GROUP BY p.user_id ORDER BY cnt DESC, p.user_id ASC LIMIT 100",
                     (group_id,),
                 ).fetchall()
-            return [{"user_id": r["user_id"], "count": str(r["cnt"])} for r in rows]
+                if not rows:
+                    return []
+                names: dict[str, str] = {}
+                target_uids = {row["user_id"] for row in rows}
+                # 为每位作者取一条最新参与的记录以提取昵称，兼容普通消息与合并转发节点。
+                sample_rows = db.execute(
+                    "SELECT p.user_id, r.payload FROM ("
+                    " SELECT p.user_id, MAX(r.rowid) AS max_rid"
+                    " FROM record_participants p JOIN records r ON r.id = p.record_id"
+                    " WHERE r.group_id = ? AND r.deleted_at IS NULL AND p.involved = 1"
+                    " GROUP BY p.user_id"
+                    ") p JOIN records r ON r.rowid = p.max_rid",
+                    (group_id,),
+                ).fetchall()
+                for srow in sample_rows:
+                    uid = srow["user_id"]
+                    if uid not in target_uids:
+                        continue
+                    try:
+                        rec = QuoteRecord.from_dict(json.loads(srow["payload"]))
+                    except (ValueError, TypeError):
+                        continue
+                    for author in rec.iter_authors():
+                        if author.user_id == uid and author.nickname:
+                            names[uid] = author.nickname
+                            break
+            return [
+                {
+                    "user_id": r["user_id"],
+                    "nickname": names.get(r["user_id"]) or r["user_id"],
+                    "count": int(r["cnt"]),
+                }
+                for r in rows
+            ]
 
         return await self._run(run)
 

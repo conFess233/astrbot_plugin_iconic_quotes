@@ -75,7 +75,11 @@ function updateFilterOptions() {
   const curAuthor = authorSel.value;
   authorSel.replaceChildren(
     el("option", { value: "", text: "全部作者" }),
-    ...state.authors.map((a) => el("option", { value: a.user_id, text: `${a.nickname} (${a.user_id})` })),
+    ...state.authors.map((a) => {
+      const name = (a.nickname || "").trim();
+      const label = name && name !== a.user_id ? `${name} (${a.user_id})` : a.user_id;
+      return el("option", { value: a.user_id, text: a.count ? `${label} · ${a.count}` : label });
+    }),
   );
   if (curAuthor && state.authors.some((a) => a.user_id === curAuthor)) authorSel.value = curAuthor;
 
@@ -956,7 +960,9 @@ function setMode(mode, reload = true) {
     btn.setAttribute("aria-checked", String(on));
   });
   slideSeg($("#record-mode"));
-  $$("#filters .filter-extra").forEach((node) => { node.hidden = mode === "trash"; });
+  const isTrash = mode === "trash";
+  $("#filter-grid").hidden = isTrash;
+  $("#filter-toggle").hidden = isTrash;
   if (reload) task(() => loadRecords({ animate: true }));
 }
 
