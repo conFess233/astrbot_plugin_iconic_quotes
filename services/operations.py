@@ -147,6 +147,7 @@ class QuoteOperations:
         self.pending_deletions: dict[tuple[str, str], PendingDeletion] = {}
         self.reactions = ReactionTracker(storage)
         self.guess_game = GuessGameService(storage)
+        self._starting_guess: set[str] = set()
 
     def _emit_record(
         self,
@@ -921,101 +922,185 @@ class QuoteOperations:
             await self.sender.text(event, ctx, "当前群未启用群典猜猜看。")
             return
         group_id = str(event.get_group_id())
-        if self.guess_game.has_active(group_id):
+        if self.guess_game.has_active(group_id) or group_id in self._starting_guess:
             await self.sender.text(
                 event,
                 ctx,
                 "当前群正在进行一局猜猜看，请直接 @ 成员或回复昵称抢答（发“提示”可获得线索）。",
             )
             return
-        ids, _ = await self.storage.candidates(
-            group_id, excluded=values["excluded_author_ids"]
-        )
-        if not ids:
-            await self.sender.text(event, ctx, "当前群还没有可用于猜猜看的群典。")
-            return
-        sample_ids = random.sample(ids, min(len(ids), 40))
-        loaded = await self.storage.load(sample_ids)
-        eligible = [
-            rec
-            for rec in loaded
-            if rec.type == "message"
-            and rec.author
-            and rec.author.user_id
-            and not self._is_hidden(rec, values)
-            and len(rec.searchable_text().strip()) >= 4
-        ]
-        if not eligible:
-            await self.sender.text(event, ctx, "没有找到足够有辨识度的单人文字群典。")
-            return
-        chosen = random.choice(eligible)
-        assert chosen.author is not None and chosen.author.user_id is not None
-        await self.members.refresh_names(event, group_id, [chosen])
-        answer_id = chosen.author.user_id
-        answer_name = chosen.author.display_name
-        candidate_names = await self.members.candidate_names(
-            event, group_id, answer_id, values
-        )
-        candidate_names.add(answer_name)
-        timeout_s = int(values.get("guess_timeout_seconds", 30))
-
-        async def on_timeout(session: GuessSession) -> None:
-            tctx = OperationContext(session.values)
-            with contextlib.suppress(Exception):
-                await self.sender.text(
-                    session.event,
-                    tctx,
-                    f"时间到！无人猜中，这句群典的作者是【{session.answer_name}】（#{session.record.id[:8]}）。",
-                )
-
-        self.guess_game.start(
-            group_id=group_id,
-            record=chosen,
-            answer_id=answer_id,
-            answer_name=answer_name,
-            candidate_names=candidate_names,
-            timeout_seconds=timeout_s,
-            event=event,
-            values=values,
-            on_timeout=on_timeout,
-        )
-        paths: list[str] = []
+        self._starting_guess.add(group_id)
         try:
-            paths = await self.cards.card_paths(chosen, values, anonymous=True)
-            await self.sender.chain(
-                event,
-                ctx,
-                [
-                    Comp.Plain(
-                        f"猜猜这句话是谁说的？（限时 {timeout_s} 秒，直接 @ 成员或回复昵称抢答，发送“提示”看线索）"
-                    ),
-                    *[Comp.Image.fromFileSystem(p) for p in paths],
-                ],
+            ids, _ = await self.storage.candidates(
+                group_id, excluded=values["excluded_author_ids"]
             )
-        except Exception:  # noqa: BLE001 - 渲染失败降级为纯文本出题。
-            await self.sender.text(
-                event,
-                ctx,
-                f"猜猜这句话是谁说的？（限时 {timeout_s} 秒，直接 @ 成员或发昵称抢答）\n“{chosen.searchable_text().strip()[:200]}”",
+            if not ids:
+                await self.sender.text(event, ctx, "当前群还没有可用于猜猜看的群典。")
+                return
+            sample_ids = random.sample(ids, min(len(ids), 40))
+            loaded = await self.storage.load(sample_ids)
+            eligible = [
+                rec
+                for rec in loaded
+                if rec.type == "message"
+                and rec.author
+                and rec.author.user_id
+                and not self._is_hidden(rec, values)
+                and len(rec.searchable_text().strip()) >= 4
+            ]
+            if not eligible:
+                await self.sender.text(
+                    event, ctx, "没有找到足够有辨识度的单人文字群典。"
+                )
+                return
+            chosen = random.choice(eligible)
+            assert chosen.author is not None and chosen.author.user_id is not None
+            await self.members.refresh_names(event, group_id, [chosen])
+            answer_id = chosen.author.user_id
+            answer_name = chosen.author.display_name
+            candidate_names = await self.members.candidate_names(
+                event, group_id, answer_id, values
+            )
+            candidate_names.add(answer_name)
+            timeout_s = int(values.get("guess_timeout_seconds", 30))
+
+            async def on_timeout(session: GuessSession) -> None:
+                tctx = OperationContext(session.values)
+                with contextlib.suppress(Exception):
+                    await self.sender.text(
+                        session.event,
+                        tctx,
+                        f"时间到！无人猜中，这句群典的作者是【{session.answer_name}】（#{session.record.id[:8]}）。",
+                    )
+
+            # 先发出题目再起算倒计时，避免渲染耗时挤占答题时间并记录出题消息 ID。
+            prompt_msg_id: str | None = None
+            paths: list[str] = []
+            try:
+                paths = await self.cards.card_paths(chosen, values, anonymous=True)
+                prompt_msg_id = await self.sender.chain(
+                    event,
+                    ctx,
+                    [
+                        Comp.Plain(
+                            f"猜猜这句话是谁说的？（限时 {timeout_s} 秒，直接 @ 成员或回复昵称抢答，发送“提示”看线索）"
+                        ),
+                        *[Comp.Image.fromFileSystem(p) for p in paths],
+                    ],
+                )
+            except Exception:  # noqa: BLE001 - 渲染失败降级为纯文本出题。
+                prompt_msg_id = await self.sender.text(
+                    event,
+                    ctx,
+                    f"猜猜这句话是谁说的？（限时 {timeout_s} 秒，直接 @ 成员或发昵称抢答）\n“{chosen.searchable_text().strip()[:200]}”",
+                )
+            finally:
+                for p in paths:
+                    with contextlib.suppress(OSError):
+                        Path(p).unlink(missing_ok=True)
+            self.guess_game.start(
+                group_id=group_id,
+                record=chosen,
+                answer_id=answer_id,
+                answer_name=answer_name,
+                candidate_names=candidate_names,
+                timeout_seconds=timeout_s,
+                event=event,
+                values=values,
+                on_timeout=on_timeout,
+                prompt_message_id=prompt_msg_id,
             )
         finally:
-            for p in paths:
-                with contextlib.suppress(OSError):
-                    Path(p).unlink(missing_ok=True)
+            self._starting_guess.discard(group_id)
+
+    @staticmethod
+    def _reply_component_info(event: Any) -> tuple[str, bool]:
+        """提取当前消息引用的消息 ID，以及是否明显引用了群典猜猜看出题消息。"""
+        reply_id = str(raw_reply_data(event).get("id") or "")
+        replied_guess_text = False
+        bot_id = str(event.get_self_id() or "")
+        for item in event.get_messages():
+            if isinstance(item, Comp.Reply):
+                if not reply_id:
+                    reply_id = str(getattr(item, "id", "") or "")
+                sender = str(getattr(item, "sender_id", "") or "")
+                parts = [
+                    str(getattr(item, "message_str", "") or ""),
+                    str(getattr(item, "text", "") or ""),
+                ]
+                for sub in getattr(item, "chain", None) or ():
+                    if isinstance(sub, Comp.Plain) and sub.text:
+                        parts.append(sub.text)
+                text_hint = " ".join(parts)
+                if (not bot_id or not sender or sender == bot_id) and (
+                    "猜猜这句话是谁说的" in text_hint
+                ):
+                    replied_guess_text = True
+                break
+        return reply_id, replied_guess_text
+
+    @staticmethod
+    def _guess_payload(event: Any, call: CallInput) -> tuple[str, list[str]]:
+        """当用户引用出题消息并混带 @Bot 或多个段时，兜底直接从组件中提取作答文本与 @ 目标。"""
+        if call.text or call.targets:
+            return call.text, call.targets
+        bot_id = str(event.get_self_id() or "")
+        texts: list[str] = []
+        targets: list[str] = []
+        for item in event.get_messages():
+            if isinstance(item, Comp.Plain):
+                if item.text.strip():
+                    texts.append(item.text.strip())
+            elif isinstance(item, Comp.At):
+                qq = str(getattr(item, "qq", "") or "")
+                if qq and qq != "all" and qq != bot_id and qq not in targets:
+                    targets.append(qq)
+        return " ".join(texts).strip(), targets
 
     async def handle_guess_message(self, event: Any, call: CallInput) -> bool:
-        """若当前群有进行中的猜猜看，检测发言是否为抢答或提示请求；消费返回 True。"""
+        """若当前群有进行中的猜猜看或用户引用了出题消息，处理作答并阻断 LLM；消费返回 True。"""
         group_id = str(event.get_group_id() or "")
-        if not group_id or not self.guess_game.has_active(group_id):
+        if not group_id:
             return False
+        reply_id, replied_guess_text = self._reply_component_info(event)
+        prompt_state, ended_answer = self.guess_game.prompt_reply_state(
+            group_id, reply_id
+        )
+        if not self.guess_game.has_active(group_id):
+            recent_answer = (
+                ended_answer
+                if prompt_state == "ended"
+                else self.guess_game.recent_ended_answer(group_id)
+                if replied_guess_text
+                else None
+            )
+            if prompt_state == "ended" or recent_answer is not None:
+                event.should_call_llm(False)
+                values = self.settings.for_group(group_id)
+                ctx = OperationContext(values)
+                suffix = f"，答案是【{recent_answer}】" if recent_answer else ""
+                await self.sender.text(event, ctx, f"这局猜猜看已经结束啦{suffix}。")
+                return True
+            return False
+        replied_prompt = prompt_state == "active" or replied_guess_text
+        guess_text, guess_targets = (
+            self._guess_payload(event, call)
+            if replied_prompt
+            else (call.text, call.targets)
+        )
         sender_id = str(event.get_sender_id() or "")
         status, session, score = await self.guess_game.check_guess(
-            group_id, sender_id, text=call.text, targets=call.targets
+            group_id,
+            sender_id,
+            text=guess_text,
+            targets=guess_targets,
+            replied_prompt=replied_prompt,
         )
-        if status == "none" or session is None:
+        if session is None:
             return False
         ctx = OperationContext(session.values)
         if status == "hint":
+            event.should_call_llm(False)
             shown, _ = display_record_time(
                 session.record.source_sent_at, session.record.recorded_at, "%Y年%m月"
             )
@@ -1025,6 +1110,7 @@ class QuoteOperations:
             await self.sender.text(event, ctx, clue + "。")
             return True
         if status == "correct" and score is not None:
+            event.should_call_llm(False)
             guesser = event.get_sender_name() or sender_id
             await self.sender.text(
                 event,
@@ -1032,6 +1118,17 @@ class QuoteOperations:
                 f"恭喜 {guesser} 猜中！作者正是【{session.answer_name}】（#{session.record.id[:8]}）\n"
                 f"当前战绩：猜中 {score['correct']} 次｜连胜 {score['streak']} 局（最高 {score['best_streak']}）",
             )
+            return True
+        if status == "wrong":
+            if replied_prompt:
+                event.should_call_llm(False)
+                hint_tip = "（发“提示”可看线索）" if not session.hinted else ""
+                await self.sender.text(event, ctx, f"不对哦，再猜猜~{hint_tip}")
+                return True
+            return False
+        if replied_prompt:
+            # 引用出题消息重复要提示或发空内容时也拦截，避免误唤醒 LLM 对话。
+            event.should_call_llm(False)
             return True
         return False
 

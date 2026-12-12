@@ -346,7 +346,7 @@ class IconicQuotesPlugin(Star):
             call=call,
         )
 
-    @filter.event_message_type(filter.EventMessageType.ALL)
+    @filter.event_message_type(filter.EventMessageType.ALL, priority=50)
     async def keyword_listener(self, event: AstrMessageEvent):
         """处理无前缀关键词、猜猜看抢答、引用回执快捷操作、戳一戳与表情投票。"""
         await self._note_session(event)
@@ -361,6 +361,7 @@ class IconicQuotesPlugin(Star):
             return
         call = call_input(event)
         if await self.operations.handle_guess_message(event, call):
+            event.should_call_llm(False)
             event.stop_event()
             return
         if not call.text:
