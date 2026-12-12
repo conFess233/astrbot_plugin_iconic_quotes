@@ -190,6 +190,7 @@ class CardRenderer:
         data = {
             "width": settings["card_width"],
             "theme": settings["card_theme"],
+            "custom_css": settings.get("card_custom_css", ""),
             **help_card_data(overview),
         }
         return await self.t2i.render(await self._template("help.html"), data, settings)

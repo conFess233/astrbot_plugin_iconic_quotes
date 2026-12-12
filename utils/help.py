@@ -96,6 +96,8 @@ def operation_usage(values: dict[str, Any], operation: str) -> str:
     return render_help_template(values.get(f"help_{operation}_template", ""), values)
 
 
+DEFAULT_HELP_SUBTITLE = "收录群友金句，随时翻出来回味"
+DEFAULT_HELP_BADGE = "群典"
 HELP_FOOTER = "支持 @成员 群典、群典 @成员 或 群典 @甲 @乙；关键词末尾可带标点，也可引用机器人回执回复“撤回”或“精选”。"
 HELP_SECTIONS = (
     ("add", "添加"),
@@ -105,15 +107,38 @@ HELP_SECTIONS = (
     ("delete", "删除"),
     ("help", "帮助"),
 )
+DEFAULT_SECTION_TEMPLATES = {
+    "help_add_template": "引用一条消息（可加 +N/-N 连录或 #标签）或合并转发后发送 /添加群典；关键词：{add_keywords}",
+    "help_query_template": "/群典、/群典 <关键词>、/群典 搜 <词>、/群典 #ID、/群典 #标签、/群典 @某人、/群典 @甲 @乙；关键词：{query_keywords}",
+    "help_burst_template": "/爆典 @某人 [页码]（支持昵称）；关键词：{burst_keywords}",
+    "help_info_template": "/群典 info、/群典 info @某人、/群典 排行、/群典 月报",
+    "help_delete_template": "/删除群典 <关键词或 #记录ID>，预览后发送 /确认删除；也可直接引用回执回复“撤回”",
+    "help_help_template": "/群典 help",
+}
 
 
 def build_help_text(values: dict[str, Any]) -> str:
-    """当前配置下的完整帮助：总模板留空时使用内置最新默认文案，末尾附调用说明。"""
+    """当前配置下的完整帮助。
+
+    填写总帮助模板时完全以用户模板为准（不强加固定页脚）；
+    留空时若修改过下方分项用法则按分项组合，否则使用内置最新默认文案。
+    """
     raw_overview = str(values.get("help_overview_template") or "").strip()
     if raw_overview:
-        overview = render_help_template(raw_overview, values)
-    else:
-        overview = render_help_template(DEFAULT_HELP_OVERVIEW, values)
+        return render_help_template(raw_overview, values)
+    section_customized = any(
+        str(values.get(key, default) or "").strip() != default
+        for key, default in DEFAULT_SECTION_TEMPLATES.items()
+    )
+    if section_customized:
+        lines = ["群典帮助"]
+        for op, label in HELP_SECTIONS:
+            body = operation_usage(values, op)
+            if body:
+                lines.append(f"{label}：{body}")
+        lines.append(HELP_FOOTER)
+        return "\n".join(lines)
+    overview = render_help_template(DEFAULT_HELP_OVERVIEW, values)
     return f"{overview}\n{HELP_FOOTER}"
 
 
@@ -121,19 +146,32 @@ def build_help_text(values: dict[str, Any]) -> str:
 _COMMAND = re.compile(r"/[^\s，、；;,。<>&]+(?: [A-Za-z\u4e00-\u9fff]+)?")
 _ARGUMENT = re.compile(r"&lt;[^&]*?&gt;|\[[^\]]+\]")
 _KEYWORDS = re.compile(r"[；;]?\s*关键词[：:]\s*")
+_ROW_PREFIX = re.compile(r"^([^\s/:：]{1,6})[：:]\s*(.*)$")
 
 
 def help_card_data(overview: str) -> dict[str, Any]:
-    """把渲染后的帮助文本拆成卡片数据：标题、按操作分行的用法与补充说明。"""
+    """把渲染后的帮助文本拆成卡片数据：标题、副标题、徽章、按操作分行的用法与补充说明。"""
     lines = [line.strip() for line in overview.splitlines() if line.strip()]
     title = "群典帮助"
-    if lines and "：" not in lines[0] and ":" not in lines[0]:
+    subtitle = DEFAULT_HELP_SUBTITLE
+    badge = DEFAULT_HELP_BADGE
+    if lines and not _ROW_PREFIX.match(lines[0]):
         title = lines.pop(0)
     rows: list[dict[str, Any]] = []
     notes: list[str] = []
     for line in lines:
-        label, separator, rest = line.partition("：")
-        if not separator or not label or len(label) > 6:
+        matched = _ROW_PREFIX.match(line)
+        if not matched:
+            notes.append(html.escape(line))
+            continue
+        label, rest = matched.group(1), matched.group(2).strip()
+        if label == "副标题":
+            subtitle = rest
+            continue
+        if label == "徽章":
+            badge = rest
+            continue
+        if not rest:
             notes.append(html.escape(line))
             continue
         parts = _KEYWORDS.split(rest, maxsplit=1)
@@ -154,4 +192,10 @@ def help_card_data(overview: str) -> dict[str, Any]:
                 "keywords": [html.escape(word) for word in words if word],
             }
         )
-    return {"title": html.escape(title), "rows": rows, "notes": notes}
+    return {
+        "title": html.escape(title),
+        "subtitle": html.escape(subtitle),
+        "badge": html.escape(badge),
+        "rows": rows,
+        "notes": notes,
+    }

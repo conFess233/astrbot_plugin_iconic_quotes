@@ -14,6 +14,7 @@ const state = {
   saved: null,
   draft: null,
   legacyCssWarnings: [],
+  defaultHelpOverview: "",
   scope: "global",
   section: "trigger",
   overrideGroup: "",
@@ -42,6 +43,7 @@ function applySchema(schema) {
     }
   }
   state.legacyCssWarnings = schema.legacy_css_warnings || [];
+  state.defaultHelpOverview = schema.default_help_overview || "";
   if (SECTIONS.length && !SECTIONS.some((s) => s.id === state.section)) {
     state.section = SECTIONS[0].id;
   }
@@ -182,9 +184,11 @@ function control(field, value, onChange, { disabled = false, id } = {}) {
     }
     case "list":
     case "textarea": {
-      const area = el("textarea.input.area", { ...common, rows: field.type === "list" ? 3 : 4, spellcheck: "false" });
+      const area = el("textarea.input.area", { ...common, rows: field.type === "list" ? 3 : field.key === "help_overview_template" ? 9 : 4, spellcheck: "false" });
       area.value = field.type === "list" ? (current || []).join("\n") : current || "";
-      area.addEventListener("change", () => onChange(field.type === "list" ? parseLines(area.value) : area.value));
+      const sync = () => onChange(field.type === "list" ? parseLines(area.value) : area.value);
+      area.addEventListener("change", sync);
+      if (field.type === "textarea") area.addEventListener("input", sync);
       return area;
     }
     case "roles": {
@@ -469,6 +473,22 @@ function previewPanel(sectionId) {
         },
       })))
     : null;
+  const helpTools = kind === "help" && state.defaultHelpOverview
+    ? el("div.preset-bar", {},
+      el("span.muted", { text: "快速自定义：" }),
+      el("button.btn.btn-ghost.btn-sm", {
+        type: "button",
+        text: "填入默认帮助模板",
+        onclick: () => {
+          state.draft.help_overview_template = state.defaultHelpOverview;
+          renderBody();
+          updateTabDots();
+          renderDraft();
+          markPreviewStale();
+          toast("已将内置默认帮助填入总帮助模板，可直接修改并预览");
+        },
+      }))
+    : null;
   if (last) {
     showImages(last.images);
     stale.hidden = last.draft === JSON.stringify(state.draft);
@@ -481,6 +501,7 @@ function previewPanel(sectionId) {
         el("p.muted", { text: "使用当前草稿，未保存的修改也会生效；渲染走所配置的文转图服务。" })),
       button),
     presetBar,
+    helpTools,
     sample,
     stale,
     result);
@@ -748,6 +769,7 @@ export async function save(button) {
       state.draft = clone(saved);
       const schema = await bridge.apiGet("config/schema");
       state.legacyCssWarnings = schema.legacy_css_warnings || [];
+  state.defaultHelpOverview = schema.default_help_overview || "";
       refresh();
       toast("配置已保存并生效");
     });

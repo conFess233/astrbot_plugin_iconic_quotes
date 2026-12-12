@@ -131,6 +131,7 @@ body {
   background: var(--accent);
   opacity: .55;
 }
+{{ custom_css }}
 </style>
 </head>
 <body>
@@ -138,9 +139,9 @@ body {
   <header class="head">
     <div>
       <div class="title">{{ title }}</div>
-      <div class="subtitle">收录群友金句，随时翻出来回味</div>
+      {% if subtitle %}<div class="subtitle">{{ subtitle }}</div>{% endif %}
     </div>
-    <div class="badge">群典</div>
+    {% if badge %}<div class="badge">{{ badge }}</div>{% endif %}
   </header>
   {% if rows %}<section class="rows">{% for row in rows %}
     <div class="row">

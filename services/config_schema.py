@@ -747,10 +747,10 @@ FIELDS: tuple[FieldSpec, ...] = (
         "总帮助模板",
         "textarea",
         "",
-        "留空时始终使用插件内置最新帮助文案；支持占位符。",
+        "留空时使用内置默认文案（或下方已修改的分项用法）。首行可写标题，可选“副标题：…”与“徽章：…”，其余按“标签：内容”渲染为卡片行；支持占位符。",
         overridable=True,
         help_template=True,
-        level="advanced",
+        level="basic",
     ),
     FieldSpec(
         "help_add_template",
@@ -1177,6 +1177,8 @@ HELP_TEMPLATE_KEYS: frozenset[str] = frozenset(
 
 def describe_schema() -> dict[str, Any]:
     """生成前端管理页渲染配置表单所需的完整声明。"""
+    from ..utils.help import DEFAULT_HELP_OVERVIEW, HELP_FOOTER
+
     by_section: dict[str, list[dict[str, Any]]] = {sec.id: [] for sec in SECTIONS}
     for spec in FIELDS:
         by_section[spec.section].append(spec.to_ui_dict())
@@ -1192,4 +1194,5 @@ def describe_schema() -> dict[str, Any]:
         ],
         "override_keys": sorted(GROUP_OVERRIDE_KEYS),
         "role_options": [[k, v] for k, v in ROLE_OPTIONS],
+        "default_help_overview": f"{DEFAULT_HELP_OVERVIEW}\n{HELP_FOOTER}",
     }
