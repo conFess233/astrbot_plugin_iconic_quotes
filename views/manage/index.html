@@ -20,6 +20,7 @@
         <nav id="island" class="island" aria-label="管理模块">
           <span class="pill" aria-hidden="true"></span>
           <button type="button" class="on" data-view="records" aria-current="page" data-i="archive">记录</button>
+          <button type="button" data-view="insights" data-i="chart">看板</button>
           <button type="button" data-view="config" data-i="settings">配置<span id="config-badge" class="badge" hidden></span></button>
           <button type="button" data-view="backup" data-i="backup">备份</button>
           <button type="button" data-view="audit" data-i="history">审计</button>
@@ -33,24 +34,37 @@
       <main id="view-records" class="view on">
         <section id="stats" class="stats" aria-label="当前群统计"></section>
         <div class="section-head">
-          <h2>记录</h2>
+          <div class="head-left">
+            <h2>记录</h2>
+            <div id="record-mode" class="segmented" role="radiogroup" aria-label="记录视图">
+              <span class="seg-pill" aria-hidden="true"></span>
+              <button type="button" role="radio" class="on" aria-checked="true" data-mode="active">有效记录</button>
+              <button type="button" role="radio" aria-checked="false" data-mode="trash">回收站<span id="trash-badge" class="badge" hidden>0</span></button>
+            </div>
+          </div>
           <label class="field inline">群聊<select id="group" class="input"></select></label>
         </div>
         <div class="ruler" aria-hidden="true"></div>
         <div id="records-layout" class="layout">
           <div class="main">
             <form id="filters" class="card card-pad filters" role="search">
-              <label class="field search-field">搜索<input id="search" class="input" type="search" placeholder="正文、昵称、QQ 或记录 ID" /></label>
+              <label class="field search-field">搜索<input id="search" class="input" type="search" placeholder="正文、备注、标签、昵称、QQ 或 ID（空格多词）" /></label>
               <button id="filter-toggle" class="btn btn-ghost filter-toggle" type="button" aria-expanded="false" aria-controls="filters">筛选</button>
+              <label class="field filter-extra">作者<select id="filter-author" class="input"><option value="">全部作者</option></select></label>
+              <label class="field filter-extra">标签<select id="filter-tag" class="input"><option value="">全部标签</option></select></label>
               <label class="field filter-extra">类型<select id="filter-type" class="input"><option value="">全部</option><option value="message">普通消息</option><option value="forward">合并转发</option></select></label>
               <label class="field filter-extra">图片<select id="filter-image" class="input"><option value="">不限</option><option value="true">包含图片</option><option value="false">不含图片</option></select></label>
-              <label class="field filter-extra">状态<select id="filter-health" class="input"><option value="">不限</option><option value="healthy">正常</option><option value="broken">缺少媒体</option></select></label>
+              <label class="field filter-extra">状态<select id="filter-health" class="input"><option value="">不限</option><option value="healthy">正常</option><option value="broken">缺少媒体</option><option value="starred">典中典精选</option></select></label>
+              <label class="field filter-extra">排序<select id="filter-sort" class="input"><option value="recent">最新收录</option><option value="oldest">最早收录</option><option value="source">原发表时间</option><option value="hot">热度优先</option></select></label>
               <button id="query" class="btn btn-primary" type="submit" data-i="search">查询</button>
             </form>
             <section class="card table-card">
               <div class="table-tools">
                 <div><strong id="total">0 条结果</strong><span id="selinfo">点击一行查看详情</span></div>
-                <button id="delete-selected" class="btn btn-danger btn-sm" type="button" data-i="trash" disabled>删除所选</button>
+                <div class="tool-actions">
+                  <button id="restore-selected" class="btn btn-tonal btn-sm" type="button" data-i="rotate" hidden disabled>恢复所选</button>
+                  <button id="delete-selected" class="btn btn-danger btn-sm" type="button" data-i="trash" disabled>删除所选</button>
+                </div>
               </div>
               <div class="table-scroll">
                 <table>
@@ -60,7 +74,7 @@
                       <th>发送者</th>
                       <th>内容摘要</th>
                       <th class="col-opt">类型</th>
-                      <th class="col-opt">记录时间</th>
+                      <th class="col-opt">时间</th>
                       <th class="col-opt">状态</th>
                     </tr>
                   </thead>
@@ -85,10 +99,27 @@
         </div>
       </main>
 
+      <!-- 看板 -->
+      <main id="view-insights" class="view">
+        <div class="section-head">
+          <h2>数据看板</h2>
+          <label class="field inline">群聊<select id="insights-group" class="input"></select></label>
+        </div>
+        <div class="ruler" aria-hidden="true"></div>
+        <section id="insights-kpis" class="stats" aria-label="核心指标"></section>
+        <div id="insights-body" class="insights-grid"></div>
+      </main>
+
       <!-- 配置 -->
       <main id="view-config" class="view">
         <div class="section-head">
-          <h2>配置</h2>
+          <div class="head-left">
+            <h2>配置</h2>
+            <label class="adv-toggle">
+              <button id="show-advanced" class="switch switch-sm" type="button" role="switch" aria-checked="false" aria-label="显示高级配置"></button>
+              <span>显示高级项</span>
+            </label>
+          </div>
           <div id="scope" class="segmented" role="radiogroup" aria-label="编辑范围">
             <span class="seg-pill" aria-hidden="true"></span>
             <button type="button" role="radio" class="on" aria-checked="true" data-scope="global">全局</button>
@@ -108,7 +139,7 @@
         </div>
       </main>
 
-      <!-- 备份 -->
+      <!-- 备份与维护 -->
       <main id="view-backup" class="view">
         <div class="section-head"><h2>备份与维护</h2></div>
         <div class="ruler" aria-hidden="true"></div>
@@ -116,8 +147,14 @@
           <div class="main tasks">
             <article class="card task">
               <div class="head"><span class="ico" data-i="download" aria-hidden="true"></span>
-                <div><h3>导出备份</h3><p>全部群聊的记录、被引用的图片、校验清单与可迁移配置。</p></div></div>
-              <dl class="kv"><dt>范围</dt><dd>全部群聊</dd><dt>不含</dt><dd>头像缓存、宿主登录信息</dd></dl>
+                <div><h3>导出备份</h3><p>支持全部群聊或单群导出，以及仅含记录数据库的轻量快照。</p></div></div>
+              <div class="export-opts">
+                <label class="field">导出范围<select id="export-group" class="input"><option value="">全部群聊</option></select></label>
+                <div class="switch-row">
+                  <button id="export-media" class="switch on" type="button" role="switch" aria-checked="true" aria-labelledby="export-media-lbl"></button>
+                  <span id="export-media-lbl"><strong>包含媒体图片</strong><small>关闭后仅导出数据库与配置，体积大幅缩小</small></span>
+                </div>
+              </div>
               <div class="foot"><span class="muted">导出文件为明文，请妥善保管。</span><button id="export" class="btn btn-primary" type="button" data-i="download">导出 ZIP</button></div>
             </article>
             <article class="card task">
@@ -126,9 +163,34 @@
               <div id="integrity-result"><p class="muted">日常发送只检查文件是否存在与大小；内容被改动需要在这里检查。</p></div>
               <div class="foot"><span></span><button id="integrity" class="btn btn-tonal" type="button" data-i="shield">开始检查</button></div>
             </article>
+            <article class="card task">
+              <div class="head"><span class="ico" data-i="compress" aria-hidden="true"></span>
+                <div><h3>存量媒体瘦身</h3><p>将超阈值的静态大图无损缩放并转为高压缩 JPEG，自动更新关联记录哈希。</p></div></div>
+              <div id="compress-result"><p class="muted">建议先点击“预估空间”，确认收益并导出备份后再执行压缩。</p></div>
+              <div class="foot">
+                <button id="compress-dry" class="btn btn-ghost" type="button">预估空间</button>
+                <button id="compress-run" class="btn btn-tonal" type="button" data-i="compress">执行瘦身</button>
+              </div>
+            </article>
+            <article class="card task">
+              <div class="head"><span class="ico" data-i="search" aria-hidden="true"></span>
+                <div><h3>疑似重复巡检</h3><p>扫描指定群内同作者高相似度或被包含的疑似重复群典。</p></div></div>
+              <div class="dup-bar">
+                <select id="dup-group" class="input input-sm"></select>
+                <button id="dup-scan" class="btn btn-tonal btn-sm" type="button">开始扫描</button>
+              </div>
+              <div id="dup-result"><p class="muted">选择群聊并点击扫描，可在结果中直接软删冗余条目。</p></div>
+            </article>
+            <article class="card task wide-task">
+              <div class="head"><span class="ico" data-i="backup" aria-hidden="true"></span>
+                <div><h3>服务端备份文件</h3><p>位于插件数据目录 backups/ 下的自动与手动备份，可直接下载或清理。</p></div>
+                <button id="backup-files-refresh" class="btn btn-ghost btn-sm" type="button" data-i="refresh">刷新</button>
+              </div>
+              <div id="backup-files-list"><p class="muted">加载中…</p></div>
+            </article>
             <article class="card task wide-task">
               <div class="head"><span class="ico" data-i="upload" aria-hidden="true"></span>
-                <div><h3>合并导入</h3><p>按群内内容哈希去重，只新增记录，不修改现有记录。支持 2.0 与 1.x 旧版备份。</p></div></div>
+                <div><h3>合并导入</h3><p>按群内内容哈希去重，只新增记录，不修改现有记录。支持 3.0、2.x 与 1.x 旧版备份。</p></div></div>
               <div id="import-steps" class="steps" aria-label="导入步骤"></div>
               <label id="drop" class="drop">
                 <input id="import-file" class="sr-only" type="file" accept=".zip,application/zip" />
@@ -151,6 +213,12 @@
               <dl class="kv"><dt>当前缓存</dt><dd id="avatar-stats">—</dd></dl>
               <div class="foot"><button id="avatars-cleanup" class="btn btn-ghost" type="button" data-i="broom">清理无引用</button><button id="avatars-clear" class="btn btn-danger" type="button" data-i="trash">清空头像缓存</button></div>
             </article>
+            <article class="card task">
+              <div class="head"><span class="ico" data-i="info" aria-hidden="true"></span>
+                <div><h3>服务与投票诊断</h3><p>查看插件间服务注册状态、OneBot 能力探测与表情回应投票事件。</p></div></div>
+              <div id="diag-box"><p class="muted">点击刷新查看实时诊断信息。</p></div>
+              <div class="foot"><span></span><button id="diag-refresh" class="btn btn-ghost btn-sm" type="button" data-i="refresh">刷新诊断</button></div>
+            </article>
           </div>
           <aside class="side" aria-label="操作记录">
             <div class="card side-card"><div class="side-body"><h3>操作记录</h3><ul id="backup-log" class="timeline"></ul></div></div>
@@ -170,7 +238,7 @@
             <div class="card card-pad filters audit-filters">
               <label class="field">群号<input id="audit-group" class="input" inputmode="numeric" placeholder="筛选群号" /></label>
               <label class="field">操作者<input id="audit-operator" class="input" placeholder="QQ 或 dashboard 用户" /></label>
-              <label class="field">来源<select id="audit-source" class="input"><option value="">全部来源</option><option value="command">群聊指令</option><option value="page">管理页</option><option value="page_node">管理页 · 节点</option></select></label>
+              <label class="field">来源<select id="audit-source" class="input"><option value="">全部来源</option><option value="command">群聊指令</option><option value="undo">快捷撤回</option><option value="page">管理页</option><option value="page_node">管理页 · 节点</option><option value="recycle_purge">回收站清理</option><option value="service">外部服务</option></select></label>
             </div>
             <section class="card table-card">
               <div class="table-tools">
