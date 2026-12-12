@@ -9,8 +9,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-import os
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -19,6 +17,7 @@ import aiohttp
 from astrbot.api import logger
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from ..utils.fs import atomic_write_bytes
 from .storage import QuoteStorage
 
 AVATAR_SIZE = 160
@@ -54,17 +53,7 @@ def _validated_bytes(path: Path) -> bytes:
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".avatar-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_write_bytes(path, data, prefix=".avatar-")
 
 
 def data_url(data: bytes, mime: str = "image/jpeg") -> str:
@@ -159,6 +148,45 @@ class AvatarCacheService:
             if data is not None:
                 return data_url(data)
         return await self.blank_data_url()
+
+    async def get_local_path(
+        self,
+        user_id: str | None,
+        settings: dict[str, Any],
+        *,
+        fetch_if_missing: bool = True,
+    ) -> str | None:
+        """返回本地头像绝对路径；供 avatar-cache 服务与其他插件共享使用。"""
+        normalized = _normalize_user_id(user_id)
+        if not normalized:
+            return None
+        cached = await self._cached_bytes(normalized, settings)
+        if cached is not None:
+            return str(self._path(normalized))
+        if not fetch_if_missing:
+            return None
+        data = await self._download_and_store(normalized, settings)
+        return str(self._path(normalized)) if data is not None else None
+
+    async def prefetch_many(
+        self, user_ids: list[str], settings: dict[str, Any]
+    ) -> dict[str, str | None]:
+        """并发批量预取头像，单次最多 30 个。"""
+        unique = list(
+            dict.fromkeys(
+                _normalize_user_id(uid) for uid in user_ids if _normalize_user_id(uid)
+            )
+        )[:30]
+        sem = asyncio.Semaphore(6)
+
+        async def fetch(uid: str) -> tuple[str, str | None]:
+            async with sem:
+                return uid, await self.get_local_path(
+                    uid, settings, fetch_if_missing=True
+                )
+
+        pairs = await asyncio.gather(*(fetch(uid) for uid in unique))
+        return dict(pairs)
 
     async def prefetch(self, user_id: str | None, settings: dict[str, Any]) -> None:
         """新收录普通金句后尽力补全头像，失败不影响收录结果。"""

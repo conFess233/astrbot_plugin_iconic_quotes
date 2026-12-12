@@ -1,6 +1,7 @@
-"""群成员信息缓存与历史作者身份的读取时纠正。
+"""群成员信息缓存、昵称解析与历史作者身份纠正。
 
-成员列表、单人资料和群角色共用这一处有容量上限的短期缓存，替代各模块各自缓存与逐人请求。
+拉取群成员列表时顺手回填单人资料与群角色缓存，避免随后再逐人调用 OneBot 接口；
+区分已知占位 UIN（如 NapCat 1094950020）与已退群/跨群的真实 QQ，不再误抹真实作者 ID。
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ from .onebot import call_action, member_name
 PROFILE_TTL = 300.0
 ROLE_TTL = 60.0
 CACHE_LIMIT = 4096
+# NTQQ / NapCat 合并转发中常见的匿名或缺失占位 UIN，不能当作真实成员 QQ。
+PLACEHOLDER_UINS = frozenset({"0", "1094950020", "80000000"})
 
 
 class RoleLookupError(RuntimeError):
@@ -38,11 +41,12 @@ class MemberProfile:
 
 @dataclass(slots=True)
 class Directory:
-    """群成员列表派生的索引：唯一昵称 → QQ、成员 QQ 集合、QQ → 规范化名称。"""
+    """群成员列表派生的索引：唯一昵称 → QQ、成员 QQ 集合、QQ → 规范化名称与展示名。"""
 
     unique_names: dict[str, str]
     member_ids: set[str]
     names_by_id: dict[str, set[str]]
+    display_by_id: dict[str, str]
 
 
 @dataclass(slots=True)
@@ -93,6 +97,8 @@ class MemberService:
 
     async def profile(self, event: Any, group_id: str, user_id: str) -> MemberProfile:
         """群名片优先的显示名与是否机器人；失败时返回空资料并短期缓存。"""
+        if not user_id or user_id in PLACEHOLDER_UINS:
+            return MemberProfile(None, None)
         key = (group_id, user_id)
         hit, cached = self._profiles.get(key)
         if hit:
@@ -111,6 +117,9 @@ class MemberService:
                 if "is_robot" in payload or "is_bot" in payload:
                     is_bot = bool(payload.get("is_robot") or payload.get("is_bot"))
                 profile = MemberProfile(member_name(payload), is_bot)
+                role = str(payload.get("role") or "")
+                if role in {"owner", "admin", "member"}:
+                    self._roles.put(key, role)
         except Exception as exc:  # noqa: BLE001 - OneBot 群成员接口异常类型不统一。
             logger.debug(
                 "群典：读取群成员信息失败；群=%s，用户=%s，原因=%s",
@@ -122,16 +131,24 @@ class MemberService:
         return profile
 
     async def role(self, event: Any) -> str:
-        """当前发送者的群角色；不可用时抛出 RoleLookupError。"""
-        key = (str(event.get_group_id()), str(event.get_sender_id()))
+        """当前发送者的群角色；优先读事件原始 sender.role，缺失时查接口。"""
+        group_id = str(event.get_group_id())
+        user_id = str(event.get_sender_id())
+        key = (group_id, user_id)
         hit, cached = self._roles.get(key)
         if hit:
             return cached
+        raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+        sender = raw.get("sender") if isinstance(raw, dict) else None
+        raw_role = str(sender.get("role") or "") if isinstance(sender, dict) else ""
+        if raw_role in {"owner", "admin", "member"}:
+            self._roles.put(key, raw_role)
+            return raw_role
         result = await call_action(
             event,
             "get_group_member_info",
-            group_id=int(key[0]),
-            user_id=int(key[1]),
+            group_id=int(group_id),
+            user_id=int(user_id),
             no_cache=True,
         )
         role = str(result.get("role") or "") if isinstance(result, dict) else ""
@@ -141,7 +158,7 @@ class MemberService:
         return role
 
     async def directory(self, event: Any, group_id: str) -> Directory:
-        """完整成员列表的索引；失败时抛出异常。"""
+        """完整成员列表索引，顺手回填单人资料与角色缓存；失败时抛出异常。"""
         hit, cached = self._directories.get(group_id)
         if hit:
             return cached
@@ -157,11 +174,22 @@ class MemberService:
             raise RuntimeError("群成员列表为空")
         owners: dict[str, set[str]] = {}
         names_by_id: dict[str, set[str]] = {}
+        display_by_id: dict[str, str] = {}
         for member in members:
             user_id = str(member.get("user_id") or member.get("uin") or "").strip()
             if not user_id:
                 continue
             names_by_id.setdefault(user_id, set())
+            shown = member_name(member)
+            if shown:
+                display_by_id[user_id] = shown
+            is_bot = None
+            if "is_robot" in member or "is_bot" in member:
+                is_bot = bool(member.get("is_robot") or member.get("is_bot"))
+            self._profiles.put((group_id, user_id), MemberProfile(shown, is_bot))
+            role = str(member.get("role") or "")
+            if role in {"owner", "admin", "member"}:
+                self._roles.put((group_id, user_id), role)
             for name in (member.get("card"), member.get("nickname")):
                 normalized = normalize_search(str(name or "").strip())
                 if normalized:
@@ -173,6 +201,7 @@ class MemberService:
             },
             member_ids=set(names_by_id),
             names_by_id=names_by_id,
+            display_by_id=display_by_id,
         )
         self._directories.put(group_id, directory)
         return directory
@@ -180,17 +209,69 @@ class MemberService:
     async def refresh_names(
         self, event: Any, group_id: str, records: Iterable[QuoteRecord]
     ) -> None:
-        """发送前按 QQ 刷新为当前群名片，失败时保留存档快照。"""
+        """发送前按 QQ 刷新为当前群名片；优先复用目录缓存，其余并发兜底。"""
         by_id: dict[str, list[AuthorSnapshot]] = {}
         for record in records:
             for author in record.iter_authors():
-                if author.user_id:
+                if author.user_id and author.user_id not in PLACEHOLDER_UINS:
                     by_id.setdefault(author.user_id, []).append(author)
-        for user_id, snapshots in by_id.items():
-            name = (await self.profile(event, group_id, user_id)).name
+        if not by_id:
+            return
+        # 多人刷新前先拉一次目录填充缓存，免去 N 次逐人 RPC。
+        if len(by_id) > 1:
+            with contextlib.suppress(Exception):
+                await self.directory(event, group_id)
+        sem = asyncio.Semaphore(8)
+
+        async def fetch(uid: str) -> tuple[str, str | None]:
+            async with sem:
+                return uid, (await self.profile(event, group_id, uid)).name
+
+        pairs = await asyncio.gather(*(fetch(uid) for uid in by_id))
+        for user_id, name in pairs:
             if name:
-                for snapshot in snapshots:
+                for snapshot in by_id[user_id]:
                     snapshot.nickname = name
+
+    async def find_by_name(
+        self,
+        event: Any,
+        group_id: str,
+        query_name: str,
+        settings: dict[str, Any],
+    ) -> list[tuple[str, str]]:
+        """按 QQ、手工别名、当前群名片/昵称精确或模糊查找成员，返回 [(user_id, display_name)]。"""
+        needle = normalize_search(query_name)
+        if not needle:
+            return []
+        if needle.isdigit() and needle not in PLACEHOLDER_UINS:
+            prof = await self.profile(event, group_id, needle)
+            return [(needle, prof.name or needle)]
+        manual = self.alias_map(group_id, settings)
+        if needle in manual:
+            uid = manual[needle]
+            prof = await self.profile(event, group_id, uid)
+            return [(uid, prof.name or query_name)]
+        directory: Directory | None = None
+        with contextlib.suppress(Exception):
+            directory = await self.directory(event, group_id)
+        exact: dict[str, str] = {}
+        partial: dict[str, str] = {}
+        for alias, uid in manual.items():
+            if needle in alias:
+                partial[uid] = (
+                    directory.display_by_id.get(uid) if directory else None
+                ) or uid
+        if directory is not None:
+            for uid, names in directory.names_by_id.items():
+                shown = directory.display_by_id.get(uid) or uid
+                if needle in names:
+                    exact[uid] = shown
+                elif any(needle in name for name in names):
+                    partial[uid] = shown
+        if exact:
+            return sorted(exact.items())
+        return sorted(partial.items())
 
     async def candidate_names(
         self, event: Any, group_id: str, user_id: str, settings: dict[str, Any]
@@ -216,8 +297,7 @@ class MemberService:
         records: Iterable[QuoteRecord],
         settings: dict[str, Any],
     ) -> IdentityResolution:
-        """按手工别名、已存 QQ、唯一昵称的顺序纠正转发节点与回复作者。"""
-        # 深拷贝是有意为之：存档永远不因一次查询被隐式改写。
+        """按手工别名、有效 QQ、唯一昵称的顺序纠正转发节点与回复作者。"""
         resolved = copy.deepcopy(list(records))
         manual = self.alias_map(group_id, settings)
         directory: Directory | None = None
@@ -232,7 +312,6 @@ class MemberService:
             for node in record.iter_nodes():
                 self._resolve_author(node.author, manual, directory)
                 record_incomplete += node.author.user_id is None
-            # 回复快照同样不是普通消息作者，可安全应用管理员别名。
             for reply in record.iter_replies():
                 self._resolve_author(reply.author, manual, directory)
                 record_incomplete += reply.author.user_id is None
@@ -269,21 +348,22 @@ class MemberService:
         directory: Directory | None,
     ) -> None:
         normalized = normalize_search(author.nickname)
-        member_ids = directory.member_ids if directory else None
         unique_names = directory.unique_names if directory else {}
-        # 手工别名可覆盖旧数据中的错误 QQ；普通消息作者不会经过此方法。
+        # 手工别名可覆盖旧数据或占位号；普通消息作者不会经过此方法。
         if normalized in manual:
             author.user_id = manual[normalized]
             author.identity_source = "manual_alias"
             return
-        if author.user_id and (member_ids is None or author.user_id in member_ids):
+        # 已知占位号一律视为未确认身份，先尝试唯一昵称纠正。
+        is_placeholder = not author.user_id or author.user_id in PLACEHOLDER_UINS
+        if not is_placeholder:
+            # 保留已退群或跨群成员的真实 QQ，不再因不在当前群名单而暴力清空。
             return
-        # 成员列表可用且旧 QQ 不在群内时，才允许唯一昵称纠正错误历史字段。
         if normalized in unique_names:
             author.user_id = unique_names[normalized]
             author.identity_source = "unique_nickname"
             return
-        if member_ids is not None and author.user_id not in member_ids:
+        if author.user_id in PLACEHOLDER_UINS:
             author.raw_user_id = author.raw_user_id or author.user_id
             author.user_id = None
         author.identity_source = "unknown"

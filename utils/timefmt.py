@@ -38,6 +38,17 @@ def unix_seconds(value: str | None) -> int:
         return 0
 
 
+def display_record_time(
+    source_sent_at: str | None,
+    recorded_at: str | None,
+    fmt: str = "%Y-%m-%d %H:%M",
+) -> tuple[str | None, bool]:
+    """返回展示时间与是否来自原消息发送时间（缺失时回退收录时间）。"""
+    if source_sent_at and (formatted := local_time(source_sent_at, fmt)):
+        return formatted, True
+    return local_time(recorded_at, fmt), False
+
+
 def error_reason(error: BaseException | None) -> str:
     """生成适合日志的异常摘要，不包含消息正文或完整载荷。"""
     if error is None:
