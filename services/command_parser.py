@@ -1,20 +1,42 @@
-"""调用语法识别：从原始消息解析正文与 @ 目标，并判定关键词路由。
+"""调用语法识别：从原始消息解析正文、@ 目标、标签、连录窗口并判定路由。
 
 优先解析 OneBot 原始段，避免框架加工的昵称与正文改变调用边界。
 """
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 import astrbot.api.message_components as Comp
 
 from ..utils.help import is_help_keyword
-from ..utils.validation import match_command_syntax, parse_command_segments
+from ..utils.validation import (
+    extract_tags,
+    match_command_syntax,
+    parse_command_segments,
+    strip_trailing_punctuation,
+)
 from .onebot import REPLY_TYPES, cq_components
 
 COMMAND_EVENT_KEY = "iconic_quotes_command_event"
+
+RANK_WORDS = frozenset({"排行", "排行榜", "rank"})
+SEARCH_LIST_WORDS = frozenset({"搜", "查找", "列表", "list"})
+RECENT_WORDS = frozenset({"最新", "最近", "recent"})
+HOT_WORDS = frozenset({"热门", "最热", "hot"})
+STAR_WORDS = frozenset({"精选", "典中典", "收藏", "star"})
+GUESS_WORDS = frozenset({"猜猜", "谁说的", "guess"})
+REPORT_WORDS = frozenset({"月报", "总结", "report"})
+CHAT_IMG_WORDS = frozenset({"图", "长图", "截图"})
+LOOKUP_USER_WORDS = frozenset({"查", "找人"})
+UNDO_WORDS = frozenset({"撤回", "删典", "撤销", "取消入典"})
+STAR_TOGGLE_WORDS = frozenset({"精选", "加星", "典中典", "⭐", "🌟", "取消精选"})
+
+_WINDOW_PATTERN = re.compile(
+    r"^([+-]\d{1,2})(?:\s+(同人|only|self))?(?:\s+(.*))?$", re.IGNORECASE
+)
 
 
 @dataclass(slots=True, frozen=True)
@@ -24,11 +46,44 @@ class CallInput:
 
 
 @dataclass(slots=True, frozen=True)
+class AddOptions:
+    """添加指令的附加参数：连录偏移、是否仅同人、附加标签。"""
+
+    offset: int = 0
+    same_author: bool = False
+    tags: tuple[str, ...] = ()
+
+
+@dataclass(slots=True, frozen=True)
 class Route:
     """一次已识别的插件调用：操作名与参数尾部。"""
 
     operation: str
     argument: str | None = None
+
+
+def parse_add_tail(tail: str | None) -> AddOptions | None:
+    """解析添加命令尾部（如 `+3`、`-2 同人 #发癫`、`#标签`）；无法识别返回 None。"""
+    cleaned = strip_trailing_punctuation(str(tail or ""))
+    if not cleaned:
+        return AddOptions()
+    rest, tags = extract_tags(cleaned)
+    if not rest:
+        return AddOptions(tags=tuple(tags))
+    match = _WINDOW_PATTERN.fullmatch(rest)
+    if not match:
+        return None
+    offset = int(match.group(1))
+    same_author = bool(match.group(2))
+    extra = (match.group(3) or "").strip()
+    if extra:
+        extra_rest, extra_tags = extract_tags(extra)
+        if extra_rest:
+            return None
+        tags = list(dict.fromkeys([*tags, *extra_tags]))
+    if offset == 0 or abs(offset) > 20:
+        return None
+    return AddOptions(offset=offset, same_author=same_author, tags=tuple(tags))
 
 
 def _prefix_list(wake_prefixes: Any) -> list[str]:
@@ -40,11 +95,7 @@ def _prefix_list(wake_prefixes: Any) -> list[str]:
 
 
 def call_input(event: Any, wake_prefixes: Any = ()) -> CallInput:
-    """返回调用正文与按出现顺序去重的 @ 目标。
-
-    传入 wake_prefixes 时去掉正文开头的唤醒前缀：指令过滤器已确认过前缀，
-    而这里读的是未经框架加工的原始消息，不去掉就无法匹配自定义前缀。
-    """
+    """返回调用正文与按出现顺序去重的 @ 目标。"""
     call = _parse_call(event)
     for prefix in sorted(
         filter(None, _prefix_list(wake_prefixes)), key=len, reverse=True
@@ -125,21 +176,55 @@ def is_bot_message(event: Any) -> bool:
     return bool(sender.get("is_bot") or sender.get("is_robot"))
 
 
-RANK_WORDS = {"排行", "排行榜", "rank"}
-
-
 def _subcommand(call: CallInput, tail: str | None) -> Route | None:
-    """查询关键词后的统计子命令；普通关键词搜索返回 None。"""
-    argument = (tail or "").casefold()
-    if argument == "info":
+    """查询关键词后的全部子命令识别；普通关键词搜索返回 None。"""
+    raw = (tail or "").strip()
+    if not raw:
+        return None
+    head, _, rest = raw.partition(" ")
+    head_clean = strip_trailing_punctuation(head).casefold()
+    rest_clean = rest.strip() or None
+    if head_clean == "info" and not rest_clean:
         return Route("info")
-    if argument in RANK_WORDS and not call.targets:
+    if head_clean in RANK_WORDS and not call.targets and not rest_clean:
         return Route("rank")
+    if head_clean in SEARCH_LIST_WORDS and not call.targets:
+        return Route("search_list", rest_clean)
+    if head_clean in RECENT_WORDS and not call.targets:
+        return Route("recent", rest_clean)
+    if head_clean in HOT_WORDS and not call.targets:
+        return Route("hot", rest_clean)
+    if head_clean in STAR_WORDS:
+        return Route("starred", rest_clean)
+    if head_clean in GUESS_WORDS and not call.targets:
+        if (
+            rest_clean
+            and strip_trailing_punctuation(rest_clean).casefold() in RANK_WORDS
+        ):
+            return Route("guess_rank")
+        if not rest_clean:
+            return Route("guess")
+    if head_clean in REPORT_WORDS:
+        return Route("report", rest_clean)
+    if head_clean in CHAT_IMG_WORDS and not call.targets and rest_clean:
+        return Route("chat_card", rest_clean)
+    if head_clean in LOOKUP_USER_WORDS and not call.targets and rest_clean:
+        return Route("lookup_user", rest_clean)
     return None
 
 
+def route_add_command(call: CallInput) -> Route | None:
+    """`/添加群典` 指令：支持无参、`+N/-N [同人]` 与 `#标签`。"""
+    matched, tail = match_command_syntax(call.text, ["添加群典"])
+    if not matched:
+        return None
+    if tail and parse_add_tail(tail) is None:
+        return None
+    return Route("add", tail)
+
+
 def route_query_command(call: CallInput, values: dict[str, Any]) -> Route | None:
-    """`/群典` 指令：统计、帮助或查询；正文不完整匹配时不接管。"""
+    """`/群典` 指令：统计、帮助、子命令或查询；正文不完整匹配时不接管。"""
     matched, tail = match_command_syntax(call.text, ["群典"])
     if not matched:
         return None
@@ -151,33 +236,57 @@ def route_query_command(call: CallInput, values: dict[str, Any]) -> Route | None
 
 
 def route_keyword(
-    call: CallInput, values: dict[str, Any], *, has_source: bool
+    call: CallInput,
+    values: dict[str, Any],
+    *,
+    has_source: bool,
+    replied_bot_link: bool = False,
 ) -> Route | None:
-    """无前缀关键词：帮助 > 统计 > 爆典 > 带来源的添加 > 查询 > 无来源的添加（给出用法）。"""
+    """无前缀关键词路由。
+
+    无引用来源的纯添加关键词静默忽略，避免日常聊天提及“入典”误触发用法报错。
+    """
     if not call.text:
         return None
-    add_match = values["add_keyword_enabled"] and call.text in values["add_keywords"]
+    stripped = strip_trailing_punctuation(call.text)
+    if replied_bot_link and not call.targets:
+        if stripped in UNDO_WORDS:
+            return Route("undo")
+        if stripped in STAR_TOGGLE_WORDS:
+            return Route("star_toggle")
+    if (
+        values.get("guess_game_enabled", True)
+        and not call.targets
+        and stripped == "谁说的"
+    ):
+        return Route("guess")
+    add_matched, add_tail = match_command_syntax(
+        call.text, list(values["add_keywords"])
+    )
+    add_valid = (
+        values["add_keyword_enabled"]
+        and add_matched
+        and (not add_tail or parse_add_tail(add_tail) is not None)
+    )
     query_matched, query_tail = match_command_syntax(
-        call.text, values["query_keywords"]
+        call.text, list(values["query_keywords"])
     )
     query_match = values["query_keyword_enabled"] and query_matched
     burst_matched, burst_tail = match_command_syntax(
-        call.text, values["burst_keywords"]
+        call.text, list(values["burst_keywords"])
     )
     if (
         query_match
         and not call.targets
-        and is_help_keyword(query_tail, values["help_keywords"])
+        and is_help_keyword(query_tail, list(values["help_keywords"]))
     ):
         return Route("help")
     if query_match and (route := _subcommand(call, query_tail)):
         return route
     if values["burst_keyword_enabled"] and burst_matched:
         return Route("burst", burst_tail)
-    if add_match and has_source:
-        return Route("add")
+    if add_valid and has_source:
+        return Route("add", add_tail)
     if query_match:
         return Route("query", query_tail)
-    if add_match:
-        return Route("add")
     return None

@@ -1,12 +1,31 @@
-"""按群的忙碌与冷却状态：一个群的慢操作不影响其他群。"""
+"""按群与操作通道隔离的忙碌与冷却状态：耗时的爆典不阻塞同群入典或轻查询。"""
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
 
-# 状态表超过这个大小时顺手清掉已结束的条目；只是防止无限增长，不影响判定。
 PRUNE_THRESHOLD = 1024
+# 操作归属通道：重发送互锁冷却，写操作仅短节流不与爆典互斥，轻读不占发送通道。
+OPERATION_CHANNELS = {
+    "query": "heavy_send",
+    "burst": "heavy_send",
+    "poke": "heavy_send",
+    "guess": "heavy_send",
+    "report": "heavy_send",
+    "add": "write",
+    "delete": "write",
+    "undo": "write",
+    "star": "write",
+    "info": "light_read",
+    "rank": "light_read",
+    "help": "light_read",
+    "search_list": "light_read",
+}
+
+
+def channel_for(operation: str) -> str:
+    return OPERATION_CHANNELS.get(operation, "heavy_send")
 
 
 @dataclass(slots=True)
@@ -18,24 +37,24 @@ class CooldownDecision:
 
 
 @dataclass(slots=True)
-class _GroupState:
+class _ChannelState:
     busy: bool = False
     deadline: float = 0.0
     notified: bool = False
 
 
 class GroupCooldown:
-    """不排队的按群互斥与冷却门闩；方法内没有 await，事件循环上天然串行。"""
+    """按 (群号, 通道) 隔离的互斥与冷却门闩；方法内无 await，事件循环上天然串行。"""
 
     def __init__(self) -> None:
-        self._groups: dict[str, _GroupState] = {}
+        self._slots: dict[tuple[str, str], _ChannelState] = {}
         self._notices: dict[tuple[str, str], float] = {}
 
     def _prune(self, now: float) -> None:
-        if len(self._groups) > PRUNE_THRESHOLD:
-            self._groups = {
+        if len(self._slots) > PRUNE_THRESHOLD:
+            self._slots = {
                 key: state
-                for key, state in self._groups.items()
+                for key, state in self._slots.items()
                 if state.busy or state.deadline > now
             }
         if len(self._notices) > PRUNE_THRESHOLD:
@@ -46,17 +65,21 @@ class GroupCooldown:
             }
 
     async def try_enter(
-        self, group_id: str, *, quiet: bool = False
+        self,
+        group_id: str,
+        *,
+        quiet: bool = False,
+        channel: str = "heavy_send",
     ) -> CooldownDecision:
-        """尝试开始操作；繁忙或冷却时每群仅通知一次。
-
-        quiet 用于不向群里提示的情况（戳一戳、后台重试），不占用该群的通知机会。
-        """
+        """尝试进入指定通道；写与轻读通道不阻塞重发送通道，冷却中每通道仅通知一次。"""
         now = time.monotonic()
         self._prune(now)
-        state = self._groups.setdefault(group_id, _GroupState())
+        key = (group_id, channel)
+        state = self._slots.setdefault(key, _ChannelState())
         if not state.busy and now >= state.deadline:
-            state.busy = True
+            # 写通道与轻读通道允许并发进入（媒体写入由 media_lock 保护），只对重发送保持单槽互斥。
+            if channel == "heavy_send":
+                state.busy = True
             state.notified = False
             return CooldownDecision(accepted=True)
         if quiet:
@@ -66,15 +89,26 @@ class GroupCooldown:
         return CooldownDecision(accepted=False, should_notify=should_notify)
 
     async def leave(
-        self, group_id: str, cooldown_ms: int, *, sent_message: bool
+        self,
+        group_id: str,
+        cooldown_ms: int,
+        *,
+        sent_message: bool,
+        channel: str = "heavy_send",
     ) -> None:
-        """结束操作，并从最后一批成功发送后开始冷却。"""
-        if sent_message and cooldown_ms > 0:
-            state = self._groups.setdefault(group_id, _GroupState())
+        """结束操作；写与轻读通道不施加重发送的长冷却。"""
+        key = (group_id, channel)
+        effective_ms = cooldown_ms if channel == "heavy_send" else min(cooldown_ms, 300)
+        if sent_message and effective_ms > 0:
+            state = self._slots.setdefault(key, _ChannelState())
             state.busy = False
-            state.deadline = time.monotonic() + cooldown_ms / 1000
+            state.deadline = time.monotonic() + effective_ms / 1000
         else:
-            self._groups.pop(group_id, None)
+            state = self._slots.get(key)
+            if state is not None:
+                state.busy = False
+                if state.deadline <= time.monotonic():
+                    self._slots.pop(key, None)
 
     def allow_notice(self, group_id: str, user_id: str, cooldown_ms: int) -> bool:
         """限制权限提示的频率：无权限的用户不占用群冷却，也不能借此刷屏。"""

@@ -39,20 +39,58 @@ def validate_numeric_id(value: object, label: str = "ID") -> str:
     return text
 
 
+_TRAILING_PUNCT = "！!。.~～?？"
+LEGACY_CSS_SELECTORS = (".quote-card", ".content", ".meta", ".page")
+
+
+def strip_trailing_punctuation(value: str) -> str:
+    """移除关键词末尾常见的中英文语气标点。"""
+    return value.strip().rstrip(_TRAILING_PUNCT).strip()
+
+
+def detect_legacy_card_css(value: str) -> list[str]:
+    """检测 1.x 旧版卡片模板遗留的失效选择器。"""
+    cleaned = re.sub(r"/\*.*?\*/", "", str(value or ""), flags=re.DOTALL)
+    return [
+        selector
+        for selector in LEGACY_CSS_SELECTORS
+        if re.search(rf"{re.escape(selector)}(?![\w-])", cleaned)
+    ]
+
+
 def match_command_syntax(
     plain_text: str,
     keywords: list[str],
 ) -> tuple[bool, str | None]:
-    """完整匹配可选斜杠的关键词，并返回清理空白后的参数尾部。"""
-    for keyword in sorted(keywords, key=len, reverse=True):
-        match = re.fullmatch(
-            rf"/?{re.escape(keyword)}(?:\s+(.+))?",
-            plain_text.strip(),
-        )
-        if match:
-            tail = (match.group(1) or "").strip()
-            return True, tail or None
+    """完整匹配可选斜杠的关键词，允许关键词末尾附带常见语气标点。"""
+    raw = plain_text.strip()
+    stripped = strip_trailing_punctuation(raw)
+    for candidate in dict.fromkeys((raw, stripped)):
+        for keyword in sorted(keywords, key=len, reverse=True):
+            match = re.fullmatch(
+                rf"/?{re.escape(keyword)}(?:\s+(.+))?",
+                candidate,
+            )
+            if match:
+                tail = (match.group(1) or "").strip()
+                return True, tail or None
     return False, None
+
+
+def extract_tags(text: str) -> tuple[str, list[str]]:
+    """提取文本中形如 `#标签` 的标签（排除纯 4-32 位十六进制记录 ID），返回剩余文本与标签列表。"""
+    tags: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(1)
+        if re.fullmatch(r"[0-9a-fA-F]{4,32}", token):
+            return match.group(0)
+        if token not in tags and len(token) <= 20:
+            tags.append(token)
+        return ""
+
+    rest = re.sub(r"(?:^|\s)#([^\s#]+)", replace, text).strip()
+    return rest, tags
 
 
 def parse_record_id(value: str | None) -> str | None:

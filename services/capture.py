@@ -1,8 +1,9 @@
-"""收录引用消息、合并转发与回复快照，转换为与适配器解耦的记录模型。"""
+"""收录引用消息、合并转发、回复快照与连续上下文消息，转换为与适配器解耦的记录模型。"""
 
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
@@ -23,12 +24,14 @@ from ..models import (
 from ..utils.hashing import calculate_record_hash
 from ..utils.timefmt import error_reason, now_iso, utc_iso
 from .media import MediaInfo, MediaStore
-from .members import MemberService
+from .members import PLACEHOLDER_UINS, MemberService
 from .onebot import (
     FORWARD_TYPES,
     NESTED_NODE_SENTINEL,
     REPLY_TYPES,
+    OneBotCapabilities,
     RawForward,
+    RawPlaceholder,
     RawReply,
     RawSticker,
     call_action,
@@ -41,6 +44,9 @@ from .onebot import (
 
 # (新增字节数, 容量上限) → 是否有足够空间；实现方负责按需清理头像缓存。
 ReserveSpace = Callable[[int, int], Awaitable[bool]]
+
+# 单次合并转发内外部引用追溯总超时，防止大量过期引用拖慢收录。
+REPLY_TRACE_BUDGET_SECONDS = 6.0
 
 
 class CaptureError(RuntimeError):
@@ -84,7 +90,7 @@ def _node_group(raw_node: Any) -> str | None:
 
 @dataclass(slots=True)
 class CaptureSession:
-    """一次收录的累计状态：限额计数、新写入的媒体与忽略的消息段。"""
+    """一次收录的累计状态：限额计数、新写入的媒体、忽略段与引用追溯预算。"""
 
     settings: dict[str, Any]
     media: dict[str, MediaInfo] = field(default_factory=dict)
@@ -92,10 +98,12 @@ class CaptureSession:
     images: int = 0
     nodes: int = 0
     ignored_segments: int = 0
-    # 转发树内全部节点按消息 ID / 序号索引，节点间的回复优先在本地解析。
     local_messages: dict[str, LocalMessage] = field(default_factory=dict)
-    # 合并转发使用单独的图片上限。
     is_forward: bool = False
+    trace_deadline: float = field(
+        default_factory=lambda: time.monotonic() + REPLY_TRACE_BUDGET_SECONDS
+    )
+    failed_reply_ids: set[str] = field(default_factory=set)
 
     @property
     def new_bytes(self) -> int:
@@ -109,16 +117,21 @@ def _as_author(
     raw_user_id: Any = None,
     identity_source: str | None = None,
 ) -> AuthorSnapshot:
-    normalized_id = str(user_id).strip() if user_id not in (None, "", 0, "0") else None
-    normalized_raw = (
+    raw_norm = (
         str(raw_user_id).strip()
         if raw_user_id not in (None, "", 0, "0")
-        else normalized_id
+        else (str(user_id).strip() if user_id not in (None, "", 0, "0") else None)
+    )
+    normalized_id = (
+        str(user_id).strip()
+        if user_id not in (None, "", 0, "0")
+        and str(user_id).strip() not in PLACEHOLDER_UINS
+        else None
     )
     return AuthorSnapshot(
         user_id=normalized_id,
         nickname=str(nickname or normalized_id or "未知用户").strip(),
-        raw_user_id=normalized_raw,
+        raw_user_id=raw_norm,
         identity_source=identity_source or ("onebot" if normalized_id else "unknown"),
     )
 
@@ -195,20 +208,28 @@ def _parse_forward_node(raw_node: Any) -> tuple[AuthorSnapshot, list[Any], str |
     return author, segment_components(raw_content), utc_iso(data.get("time"))
 
 
+def _extract_history_list(payload: Any) -> list[dict[str, Any]]:
+    normalized = unwrap(payload)
+    if isinstance(normalized, list):
+        raw_messages = normalized
+    elif isinstance(normalized, dict):
+        raw_messages = normalized.get("messages") or normalized.get("message") or []
+        if isinstance(raw_messages, dict):
+            raw_messages = [raw_messages]
+    else:
+        return []
+    return [
+        candidate
+        for item in raw_messages
+        if isinstance((candidate := unwrap(item)), dict)
+    ]
+
+
 def _find_history_message(
     payload: Any, message_id: str, message_seq: str | None, group_id: str
 ) -> dict[str, Any] | None:
-    normalized = unwrap(payload)
-    if not isinstance(normalized, dict):
-        return None
-    raw_messages = normalized.get("messages") or normalized.get("message")
-    if isinstance(raw_messages, dict):
-        raw_messages = [raw_messages]
-    if not isinstance(raw_messages, list):
-        return None
-    for item in raw_messages:
-        candidate = unwrap(item)
-        if not isinstance(candidate, dict) or not payload_components(candidate):
+    for candidate in _extract_history_list(payload):
+        if not payload_components(candidate):
             continue
         candidate_group = str(candidate.get("group_id") or "")
         if candidate_group and candidate_group != str(group_id):
@@ -232,10 +253,12 @@ class QuoteCapture:
         media: MediaStore,
         members: MemberService,
         reserve_space: ReserveSpace,
+        capabilities: OneBotCapabilities | None = None,
     ):
         self.media = media
         self.members = members
         self.reserve_space = reserve_space
+        self.capabilities = capabilities or OneBotCapabilities()
 
     async def extract(self, event: Any, session: CaptureSession) -> QuoteRecord:
         """从唯一引用或合并转发来源构造记录，并计算内容哈希。"""
@@ -268,7 +291,7 @@ class QuoteCapture:
     async def extract_message(
         self, event: Any, message_id: str, session: CaptureSession
     ) -> QuoteRecord:
-        """按消息 ID 收录，用于没有引用段的触发方式（表情回应投票）。"""
+        """按消息 ID 收录，用于表情回应投票等无引用段场景。"""
         operator = _as_author(event.get_sender_id(), event.get_sender_name())
         record = await self._from_reply(
             event,
@@ -279,6 +302,188 @@ class QuoteCapture:
         )
         record.content_hash = calculate_record_hash(record)
         return record
+
+    async def extract_context_window(
+        self,
+        event: Any,
+        session: CaptureSession,
+        *,
+        offset: int,
+        same_author: bool = False,
+    ) -> QuoteRecord:
+        """快捷连录：以引用消息为锚点，向前（offset<0）或向后（offset>0）截取连续消息打包为合并转发。"""
+        if offset == 0 or abs(offset) > 20:
+            raise CaptureError("连录条数必须在 1 到 20 之间")
+        group_id = str(event.get_group_id())
+        operator = _as_author(event.get_sender_id(), event.get_sender_name())
+        raw_reply = raw_reply_data(event)
+        reply_comp = next(
+            (item for item in event.get_messages() if isinstance(item, REPLY_TYPES)),
+            None,
+        )
+        source_id = str(
+            getattr(reply_comp, "message_id", None)
+            or getattr(reply_comp, "id", "")
+            or raw_reply.get("id")
+            or raw_reply.get("message_id")
+            or ""
+        )
+        source_seq = (
+            str(
+                getattr(reply_comp, "message_seq", None)
+                or getattr(reply_comp, "seq", "")
+                or raw_reply.get("seq")
+                or raw_reply.get("message_seq")
+                or ""
+            )
+            or None
+        )
+        if not source_id and not source_seq:
+            raise CaptureError("连录需要引用一条起始消息")
+        anchor = await self._get_message(
+            event, source_id, group_id=group_id, message_seq=source_seq
+        )
+        anchor_seq = str(
+            anchor.get("message_seq")
+            or anchor.get("real_seq")
+            or source_seq
+            or anchor.get("message_id")
+            or source_id
+        )
+        anchor_author = _payload_author(anchor).user_id
+        fetch_count = min(60, abs(offset) * (3 if same_author else 2) + 10)
+        history = await self._fetch_group_history(
+            event, group_id, anchor_seq, count=fetch_count, forward_dir=offset > 0
+        )
+        if not history:
+            raise CaptureError("当前 OneBot 实现不支持读取群历史消息，无法执行连录")
+        # 统一按时间与序号正序排列，定位锚点后按方向截取。
+        history.sort(
+            key=lambda m: (
+                int(m.get("time") or 0),
+                int(m.get("message_seq") or m.get("message_id") or 0)
+                if str(m.get("message_seq") or m.get("message_id") or "").isdigit()
+                else 0,
+            )
+        )
+        anchor_ids = {
+            str(anchor.get(k) or "")
+            for k in ("message_id", "id", "message_seq", "real_id", "real_seq")
+            if anchor.get(k) not in (None, "", 0, "0")
+        }
+        anchor_index = next(
+            (
+                idx
+                for idx, item in enumerate(history)
+                if {
+                    str(item.get(k) or "")
+                    for k in ("message_id", "id", "message_seq", "real_id", "real_seq")
+                }
+                & anchor_ids
+            ),
+            None,
+        )
+        if anchor_index is None:
+            history.append(anchor)
+            anchor_index = len(history) - 1
+        trigger_id = str(
+            getattr(event.message_obj, "message_id", None)
+            or (
+                event.message_obj.raw_message.get("message_id")
+                if isinstance(getattr(event.message_obj, "raw_message", None), dict)
+                else ""
+            )
+            or ""
+        )
+        selected = [history[anchor_index]]
+        step = 1 if offset > 0 else -1
+        idx = anchor_index + step
+        target_extra = abs(offset)
+        while 0 <= idx < len(history) and len(selected) < target_extra + 1:
+            candidate = history[idx]
+            idx += step
+            cand_id = str(candidate.get("message_id") or "")
+            if trigger_id and cand_id == trigger_id:
+                continue
+            if (
+                same_author
+                and anchor_author
+                and _payload_author(candidate).user_id != anchor_author
+            ):
+                continue
+            selected.append(candidate)
+        if offset < 0:
+            selected.reverse()
+        if len(selected) < 2:
+            raise CaptureError("未找到足够的相邻消息用于连录")
+        session.is_forward = True
+        nodes, total_text = await self._capture_nodes(
+            event,
+            selected,
+            group_id,
+            session,
+            depth=1,
+            ancestors=set(),
+        )
+        if total_text > session.settings["max_forward_text_chars"]:
+            raise CaptureError("合并转发累计文字长度超过配置上限")
+        record = QuoteRecord(
+            id=uuid.uuid4().hex,
+            type="forward",
+            group_id=group_id,
+            author=None,
+            nodes=nodes,
+            source_message_id=source_id or None,
+            source_sent_at=utc_iso(selected[0].get("time")),
+            recorded_at=now_iso(),
+            recorded_by=operator,
+        )
+        record.identity_incomplete = record.has_unknown_authors()
+        record.content_hash = calculate_record_hash(record)
+        return record
+
+    async def _fetch_group_history(
+        self,
+        event: Any,
+        group_id: str,
+        anchor_seq: str,
+        *,
+        count: int,
+        forward_dir: bool,
+    ) -> list[dict[str, Any]]:
+        """拉取锚点附近的群历史消息，兼容不同 OneBot 实现的参数方向。"""
+        seq_val: Any = int(anchor_seq) if str(anchor_seq).isdigit() else anchor_seq
+        variants: list[dict[str, Any]] = []
+        if forward_dir:
+            # 向后取消息：先尝试不带锚点拉最近 N 条，再兜底传 message_seq。
+            variants.append({"count": count})
+            variants.append(
+                {"message_seq": seq_val, "count": count, "reverseOrder": False}
+            )
+        else:
+            variants.append(
+                {"message_seq": seq_val, "count": count, "reverseOrder": True}
+            )
+            variants.append({"message_seq": seq_val, "count": count})
+            variants.append({"count": count})
+        for variant in variants:
+            try:
+                payload = await call_action(
+                    event,
+                    "get_group_msg_history",
+                    group_id=int(group_id),
+                    **variant,
+                )
+                items = _extract_history_list(payload)
+                if items:
+                    return items
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "群典：拉取连录历史失败；参数=%s，原因=%s",
+                    variant,
+                    error_reason(exc),
+                )
+        return []
 
     # 来源 -------------------------------------------------------------
 
@@ -317,7 +522,6 @@ class QuoteCapture:
             )
             or None
         )
-        # AstrBot 已展开 Reply.chain 时直接采用，避免重复请求易失消息 ID。
         if not chain and (source_id or source_seq):
             payload = await self._get_message(
                 event, source_id or "", group_id=group_id, message_seq=source_seq
@@ -344,7 +548,13 @@ class QuoteCapture:
         reply_snapshot, reply_missing = await self._capture_reply(
             event, chain, group_id, session, visited={source_id} if source_id else set()
         )
-        segments = await self._segments(chain, group_id, session, nested_forbidden=True)
+        segments = await self._segments(
+            chain,
+            group_id,
+            session,
+            nested_forbidden=True,
+            allow_placeholder=False,
+        )
         if not segments and reply_snapshot is None:
             raise CaptureError("引用消息没有可保存的文字、图片或表情")
         text_length = _check_text_limit(segments, settings["max_text_chars"])
@@ -389,6 +599,7 @@ class QuoteCapture:
         )
         if total_text > session.settings["max_forward_text_chars"]:
             raise CaptureError("合并转发累计文字长度超过配置上限")
+        first_sent = next((n.source_sent_at for n in nodes if n.source_sent_at), None)
         record = QuoteRecord(
             id=uuid.uuid4().hex,
             type="forward",
@@ -396,6 +607,7 @@ class QuoteCapture:
             author=None,
             nodes=nodes,
             source_message_id=source_message_id,
+            source_sent_at=first_sent,
             recorded_at=now_iso(),
             recorded_by=operator,
             source_forward_id=forward_id,
@@ -408,7 +620,6 @@ class QuoteCapture:
     ) -> tuple[list[Any], str | None]:
         if isinstance(component, RawForward):
             forward_id = component.forward_id or None
-            # NapCat 已把完整子节点放在段内时优先使用，避免再次查询后被拍平。
             if component.content:
                 raw_nodes = component.content
             elif forward_id:
@@ -445,7 +656,6 @@ class QuoteCapture:
         ancestors: set[str],
     ) -> tuple[list[ForwardNode], int]:
         settings = session.settings
-        # 节点上限按整棵树累计，而不是每一层分别计算。
         session.nodes += len(raw_nodes)
         if session.nodes > settings["max_forward_nodes"]:
             raise CaptureError("合并转发节点数超过配置上限")
@@ -458,7 +668,6 @@ class QuoteCapture:
             for identifier in _node_identifiers(raw_node):
                 session.local_messages.setdefault(identifier, local)
             parsed.append(local)
-        # 先登记本层全部节点，再登记子转发：回复可能指向同层后面的节点或子转发里的消息。
         for local in parsed:
             self._index_nested(local.chain, session)
         for local in parsed:
@@ -472,6 +681,7 @@ class QuoteCapture:
                 session,
                 visited=set(),
                 source_group=local.group_id,
+                in_forward=True,
             )
             segments: list[QuoteSegment] = []
             nested_forwards: list[NestedForward] = []
@@ -480,7 +690,11 @@ class QuoteCapture:
                 if not isinstance(component, FORWARD_TYPES):
                     ordinary.append(component)
                     continue
-                segments.extend(await self._segments(ordinary, group_id, session))
+                segments.extend(
+                    await self._segments(
+                        ordinary, group_id, session, allow_placeholder=True
+                    )
+                )
                 ordinary = []
                 if depth >= settings["max_nested_forward_depth"]:
                     raise CaptureError(
@@ -511,9 +725,14 @@ class QuoteCapture:
                     )
                 )
                 total_text += child_text
-            segments.extend(await self._segments(ordinary, group_id, session))
+            segments.extend(
+                await self._segments(
+                    ordinary, group_id, session, allow_placeholder=True
+                )
+            )
+            # 合并转发中若节点只含不支持的段，降级为占位而非整条拒收。
             if not segments and reply_snapshot is None and not nested_forwards:
-                raise CaptureError("合并转发包含无法保存的空节点")
+                segments.append(QuoteSegment(type="text", text="[非文字消息]"))
             total_text += _check_text_limit(segments, settings["max_text_chars"])
             total_text += _reply_text_length(reply_snapshot)
             nodes.append(
@@ -556,6 +775,7 @@ class QuoteCapture:
         visited: set[str],
         depth: int = 1,
         source_group: str | None = None,
+        in_forward: bool = False,
     ) -> tuple[ReplySnapshot | None, bool]:
         settings = session.settings
         replies = [item for item in chain if isinstance(item, REPLY_TYPES)]
@@ -590,18 +810,22 @@ class QuoteCapture:
             session.local_messages.get(message_seq) if message_seq else None
         )
         if local is not None:
-            # 被回复的消息就在本次转发里：直接使用转发内容，不依赖易失的消息 ID。
             author = AuthorSnapshot(
                 user_id=local.author.user_id,
                 nickname=local.author.nickname,
                 raw_user_id=local.author.raw_user_id,
                 identity_source=local.author.identity_source,
             )
-            # 回复快照不保存子转发：被回复节点中的聊天记录以文字占位。
             reply_chain = [
                 Comp.Plain("[聊天记录]") if isinstance(item, FORWARD_TYPES) else item
                 for item in local.chain
             ]
+        elif in_forward and (
+            visit_key in session.failed_reply_ids
+            or time.monotonic() > session.trace_deadline
+        ):
+            # 同一转发内已确认失效或超出总追溯时间预算，直接标记引用丢失，避免拖慢收录。
+            return None, True
         else:
             try:
                 payload = await self._get_message(
@@ -609,6 +833,7 @@ class QuoteCapture:
                     message_id,
                     group_id=source_group or group_id,
                     message_seq=message_seq,
+                    skip_history_without_seq=in_forward,
                 )
                 message_seq = (
                     str(
@@ -623,7 +848,8 @@ class QuoteCapture:
                 reply_chain = fallback_chain or payload_components(payload)
                 author = _payload_author(payload)
             except CaptureError as exc:
-                logger.warning(
+                session.failed_reply_ids.add(visit_key)
+                logger.debug(
                     "群典：引用源无法追溯，已标记引用丢失；消息ID=%s，消息序号=%s，层级=%s，原因=%s",
                     message_id or "无",
                     message_seq or "无",
@@ -631,7 +857,6 @@ class QuoteCapture:
                     error_reason(exc),
                 )
                 if not fallback_chain:
-                    # 当前正文仍可保存时，只丢弃无法追溯的更早引用关系。
                     return None, True
                 reply_chain = fallback_chain
                 incomplete = True
@@ -642,7 +867,11 @@ class QuoteCapture:
         author = await self._resolve_author(event, group_id, author)
         await self._check_author_allowed(event, group_id, author, settings)
         segments = await self._segments(
-            reply_chain, group_id, session, nested_forbidden=True
+            reply_chain,
+            group_id,
+            session,
+            nested_forbidden=True,
+            allow_placeholder=True,
         )
         nested_exists = any(isinstance(item, REPLY_TYPES) for item in reply_chain)
         truncated = nested_exists and depth >= settings["max_reply_depth"]
@@ -656,9 +885,10 @@ class QuoteCapture:
                 visited={*visited, visit_key},
                 depth=depth + 1,
                 source_group=local.group_id if local is not None else source_group,
+                in_forward=in_forward,
             )
         if not segments and nested is None and not truncated:
-            raise CaptureError("被回复消息没有可保存的文字、图片或表情")
+            return None, True
         _check_text_limit(segments, settings["max_text_chars"])
         return ReplySnapshot(
             author=author,
@@ -680,6 +910,7 @@ class QuoteCapture:
         session: CaptureSession,
         *,
         nested_forbidden: bool = False,
+        allow_placeholder: bool = False,
     ) -> list[QuoteSegment]:
         result: list[QuoteSegment] = []
 
@@ -716,6 +947,11 @@ class QuoteCapture:
                 if not face_id:
                     raise CaptureError("QQ 表情缺少表情 ID")
                 result.append(QuoteSegment(type="face", face_id=face_id))
+            elif isinstance(component, RawPlaceholder):
+                if allow_placeholder:
+                    append_text(component.label)
+                else:
+                    session.ignored_segments += 1
             elif isinstance(component, FORWARD_TYPES):
                 if nested_forbidden:
                     raise CaptureError("暂不支持嵌套合并转发")
@@ -747,10 +983,15 @@ class QuoteCapture:
             limit = settings["max_media_mb"] * 1024 * 1024
             if not await self.reserve_space(session.new_bytes + len(data), limit):
                 raise ValueError("全局媒体存储容量已满")
-            info, created = await asyncio.to_thread(self.media.write, data)
+            info, created = await asyncio.to_thread(
+                self.media.write,
+                data,
+                compress=bool(settings.get("compress_large_images", False)),
+                threshold_kb=int(settings.get("compress_threshold_kb", 512)),
+            )
         except (OSError, ValueError) as exc:
             raise CaptureError(f"{label}保存失败: {exc}") from exc
-        except Exception as exc:  # 宿主下载媒体的异常类型不统一，统一归为收录失败。
+        except Exception as exc:
             raise CaptureError(f"{label}保存失败: {error_reason(exc)}") from exc
         session.media[info.sha256] = info
         if created:
@@ -781,8 +1022,11 @@ class QuoteCapture:
     async def _resolve_author(
         self, event: Any, group_id: str, author: AuthorSnapshot
     ) -> AuthorSnapshot:
-        if author.identity_source == "compat_unverified" and author.raw_user_id:
-            # data.user_id 在部分实现中并非节点作者；仅在群成员接口能验证时采用。
+        if (
+            author.identity_source == "compat_unverified"
+            and author.raw_user_id
+            and author.raw_user_id not in PLACEHOLDER_UINS
+        ):
             name = (
                 await self.members.profile(event, group_id, author.raw_user_id)
             ).name
@@ -791,14 +1035,29 @@ class QuoteCapture:
                 author.identity_source = "compat_validated"
                 author.nickname = name
             return author
-        if author.user_id is None:
+        if author.user_id is None or author.user_id in PLACEHOLDER_UINS:
             return author
         name = (await self.members.profile(event, group_id, author.user_id)).name
         if name:
             author.nickname = name
         return author
 
-    # OneBot 读取 ------------------------------------------------------
+    # OneBot 读取（带参数能力缓存） -------------------------------------
+
+    def _msg_variants(
+        self, raw_id: str, cached: tuple[str, bool] | None
+    ) -> list[tuple[str, Any, bool]]:
+        is_num = raw_id.isdigit()
+        styles = [("message_id", False), ("id", False)]
+        if is_num:
+            styles += [("message_id", True), ("id", True)]
+        if cached and cached in styles:
+            # 命中能力缓存时只做单次调用，不再盲目尝试 4 种变体。
+            styles = [cached]
+        return [
+            (key, int(raw_id) if cast_int else raw_id, cast_int)
+            for key, cast_int in styles
+        ]
 
     async def _get_message(
         self,
@@ -807,29 +1066,37 @@ class QuoteCapture:
         *,
         group_id: str,
         message_seq: str | None = None,
+        skip_history_without_seq: bool = False,
     ) -> dict[str, Any]:
         if message_id:
-            for value in dict.fromkeys(
-                (message_id, int(message_id) if message_id.isdigit() else message_id)
+            for key, value, cast_int in self._msg_variants(
+                message_id, self.capabilities.get_msg_style
             ):
-                for key in ("message_id", "id"):
-                    try:
-                        payload = unwrap(
-                            await call_action(event, "get_msg", **{key: value})
-                        )
-                        if isinstance(payload, dict) and payload_components(payload):
-                            return payload
-                    except Exception as exc:  # noqa: BLE001 - OneBot 实现异常类型不统一。
-                        logger.debug(
-                            "群典：读取引用消息失败；参数=%s，值=%s，原因=%s",
-                            key,
-                            value,
-                            error_reason(exc),
-                        )
-        # NapCat 的群历史接口按 message_seq 定位；部分旧实现把消息 ID 当作序号。
-        for raw_value in dict.fromkeys(
-            value for value in (message_seq, message_id) if value
-        ):
+                try:
+                    payload = unwrap(
+                        await call_action(event, "get_msg", **{key: value})
+                    )
+                    if isinstance(payload, dict) and payload_components(payload):
+                        self.capabilities.get_msg_style = (key, cast_int)
+                        return payload
+                except Exception as exc:  # noqa: BLE001 - OneBot 实现异常类型不统一。
+                    logger.debug(
+                        "群典：读取引用消息失败；参数=%s，值=%s，原因=%s",
+                        key,
+                        value,
+                        error_reason(exc),
+                    )
+        # 转发节点内若没有独立 message_seq，不再拿 message_id 盲查 20 条群历史。
+        history_keys = (
+            [message_seq]
+            if (skip_history_without_seq and message_seq)
+            else (
+                []
+                if skip_history_without_seq
+                else [v for v in (message_seq, message_id) if v]
+            )
+        )
+        for raw_value in dict.fromkeys(history_keys):
             value: Any = int(raw_value) if str(raw_value).isdigit() else raw_value
             for variant in (
                 {"message_seq": value, "count": 20, "reverseOrder": True},
@@ -847,40 +1114,33 @@ class QuoteCapture:
                     )
                     if matched is not None:
                         return matched
-                except Exception as exc:  # noqa: BLE001 - NapCat 扩展异常不统一。
+                except Exception as exc:  # noqa: BLE001
                     logger.debug(
-                        "群典：读取群历史回复失败；消息序号=%s，倒序=%s，原因=%s",
+                        "群典：读取群历史回复失败；消息序号=%s，原因=%s",
                         value,
-                        variant.get("reverseOrder", False),
                         error_reason(exc),
                     )
-        logger.warning(
-            "群典：引用消息读取失败；消息ID=%s，消息序号=%s，群=%s，原因=所有读取方式均未返回可用消息",
-            message_id or "无",
-            message_seq or "无",
-            group_id,
-        )
         raise CaptureError("无法读取被引用消息，消息可能已过期")
 
     async def _get_forward(self, event: Any, forward_id: str) -> dict[str, Any]:
-        """兼容 get_forward_msg 参数名和 ID 类型的差异。"""
-        for value in dict.fromkeys(
-            (forward_id, int(forward_id) if forward_id.isdigit() else forward_id)
+        """兼容 get_forward_msg 参数名和 ID 类型差异，成功后缓存能力。"""
+        for key, value, cast_int in self._msg_variants(
+            forward_id, self.capabilities.get_forward_style
         ):
-            for key in ("message_id", "id"):
-                try:
-                    payload = unwrap(
-                        await call_action(event, "get_forward_msg", **{key: value})
-                    )
-                    if forward_payload_nodes(payload):
-                        return payload
-                except Exception as exc:  # noqa: BLE001 - OneBot 实现异常类型不统一。
-                    logger.debug(
-                        "群典：读取合并转发失败；参数=%s，值=%s，原因=%s",
-                        key,
-                        value,
-                        error_reason(exc),
-                    )
+            try:
+                payload = unwrap(
+                    await call_action(event, "get_forward_msg", **{key: value})
+                )
+                if forward_payload_nodes(payload):
+                    self.capabilities.get_forward_style = (key, cast_int)
+                    return payload
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "群典：读取合并转发失败；参数=%s，值=%s，原因=%s",
+                    key,
+                    value,
+                    error_reason(exc),
+                )
         logger.warning(
             "群典：合并转发读取失败；转发ID=%s，原因=所有参数变体均未返回可用节点",
             forward_id,

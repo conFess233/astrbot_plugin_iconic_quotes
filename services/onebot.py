@@ -1,9 +1,10 @@
-"""OneBot 11 协议边界：接口调用、载荷解包、消息段解析与发送组件。"""
+"""OneBot 11 协议边界：接口调用、能力缓存、载荷解包、分享卡片解析与发送组件。"""
 
 from __future__ import annotations
 
 import asyncio
 import html
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -39,10 +40,39 @@ class RawForward:
     content: list[Any]
 
 
+@dataclass(slots=True)
+class RawPlaceholder:
+    """语音、视频、文件等暂无法本地重放的段，在合并转发中可降级为语义占位文字。"""
+
+    label: str
+
+
 FORWARD_TYPES = (RawForward, Comp.Forward, Comp.Node, Comp.Nodes)
 REPLY_TYPES = (Comp.Reply, RawReply)
 # Node 段没有可读取的 ID，用哨兵交给统一的嵌套来源检查，不能静默忽略。
 NESTED_NODE_SENTINEL = "__nested_node__"
+
+
+class OneBotCapabilities:
+    """进程内记录当前适配器可用的参数风格与特性，避免重复试错。"""
+
+    def __init__(self) -> None:
+        self.get_msg_style: tuple[str, bool] | None = None
+        self.get_forward_style: tuple[str, bool] | None = None
+        self.native_time_supported: bool | None = None
+        self.native_sticker_supported: bool | None = None
+        self.emoji_like_supported: bool | None = None
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "get_msg_style": list(self.get_msg_style) if self.get_msg_style else None,
+            "get_forward_style": (
+                list(self.get_forward_style) if self.get_forward_style else None
+            ),
+            "native_time_supported": self.native_time_supported,
+            "native_sticker_supported": self.native_sticker_supported,
+            "emoji_like_supported": self.emoji_like_supported,
+        }
 
 
 def unwrap(value: Any) -> Any:
@@ -96,6 +126,64 @@ def is_ambiguous_send_error(error: BaseException) -> bool:
     )
 
 
+# 分享卡片解析 -----------------------------------------------------------
+
+
+def _parse_json_card(raw_data: str) -> str | None:
+    """解析 QQ json/ark 分享卡片（B 站、音乐、小程序、链接等），提取可读标题与摘要。"""
+    text = html.unescape(str(raw_data or "")).strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    prompt = str(payload.get("prompt") or "").strip()
+    meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+    title = desc = url = ""
+    for section in meta.values():
+        if not isinstance(section, dict):
+            continue
+        title = title or str(section.get("title") or section.get("tag") or "").strip()
+        desc = desc or str(section.get("desc") or "").strip()
+        url = (
+            url
+            or str(
+                section.get("qqdocurl")
+                or section.get("jumpUrl")
+                or section.get("musicUrl")
+                or ""
+            ).strip()
+        )
+    parts: list[str] = []
+    if title:
+        parts.append(title)
+    if desc and desc != title:
+        parts.append(desc)
+    if not parts and prompt:
+        parts.append(prompt)
+    if not parts:
+        return None
+    summary = " - ".join(parts)
+    if url and url.startswith(("http://", "https://")):
+        return f"[分享] {summary}\n{url}"
+    return f"[分享] {summary}"
+
+
+def _parse_xml_card(raw_data: str) -> str | None:
+    """从传统 XML 分享卡片中提取 brief 或 title 属性。"""
+    text = html.unescape(str(raw_data or ""))
+    brief = re.search(r'brief="([^"]{1,120})"', text)
+    if brief and brief.group(1).strip():
+        return f"[分享] {brief.group(1).strip()}"
+    title = re.search(r"<title>([^<]{1,120})</title>", text)
+    if title and title.group(1).strip():
+        return f"[分享] {title.group(1).strip()}"
+    return None
+
+
 # 入站消息段 -------------------------------------------------------------
 
 
@@ -141,6 +229,21 @@ def raw_component(value: dict[str, Any]) -> Any:
         )
     if kind == "node":
         return Comp.Forward(id=NESTED_NODE_SENTINEL)
+    if kind == "json":
+        parsed = _parse_json_card(str(data.get("data") or ""))
+        return Comp.Plain(parsed) if parsed else RawPlaceholder("[分享卡片]")
+    if kind == "xml":
+        parsed = _parse_xml_card(str(data.get("data") or ""))
+        return Comp.Plain(parsed) if parsed else RawPlaceholder("[分享卡片]")
+    if kind == "record":
+        return RawPlaceholder("[语音]")
+    if kind == "video":
+        return RawPlaceholder("[视频]")
+    if kind == "file":
+        name = str(data.get("name") or data.get("file") or "").strip()
+        return RawPlaceholder(f"[文件：{name}]" if name else "[文件]")
+    if kind in {"poke", "dice", "rps"}:
+        return RawPlaceholder(f"[{kind}]")
     return None
 
 

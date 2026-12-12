@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import os
 import tempfile
+import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,25 @@ class T2IClient:
         for path in self.temp_dir.glob("card-*.png"):
             with contextlib.suppress(OSError):
                 path.unlink(missing_ok=True)
+        service_dir = self.temp_dir / "service-cards"
+        if service_dir.is_dir():
+            for path in service_dir.glob("*.png"):
+                with contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
+
+    def sweep_service_cards(self, ttl_seconds: float = 600.0) -> int:
+        """清理超过 TTL 的插件服务临时卡片，防止调用方未删泄漏磁盘。"""
+        service_dir = self.temp_dir / "service-cards"
+        if not service_dir.is_dir():
+            return 0
+        cutoff = time.time() - ttl_seconds
+        removed = 0
+        for path in service_dir.glob("*.png"):
+            with contextlib.suppress(OSError):
+                if path.stat().st_mtime < cutoff:
+                    path.unlink(missing_ok=True)
+                    removed += 1
+        return removed
 
     async def close(self) -> None:
         if self._http is not None and not self._http.closed:
@@ -53,9 +73,13 @@ class T2IClient:
         self._http = None
 
     async def render(
-        self, template: str, data: dict[str, Any], settings: dict[str, Any]
+        self,
+        template: str,
+        data: dict[str, Any],
+        settings: dict[str, Any],
+        *,
+        service_scoped: bool = False,
     ) -> str:
-        # 视口宽度等于卡片宽度、高度取最小值，整页截图即为卡片本身，无需再裁切留白。
         options = {
             "type": "png",
             "full_page": True,
@@ -65,17 +89,39 @@ class T2IClient:
         }
         endpoint = settings["card_t2i_endpoint"]
         if not endpoint:
-            return await self._html_render(
+            rendered = await self._html_render(
                 template, data, return_url=False, options=options
             )
+            if service_scoped:
+                return await asyncio.to_thread(
+                    self._move_to_service_dir, Path(rendered)
+                )
+            return rendered
         return await self._request(
             normalize_endpoint(endpoint),
             {"tmpl": template, "tmpldata": data, "json": False, "options": options},
             timeout=settings["card_t2i_timeout_s"],
+            service_scoped=service_scoped,
         )
 
+    def _move_to_service_dir(self, source: Path) -> str:
+        target_dir = self.temp_dir / "service-cards"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        fd, dest = tempfile.mkstemp(dir=target_dir, prefix="svc-", suffix=".png")
+        os.close(fd)
+        dest_path = Path(dest)
+        dest_path.write_bytes(source.read_bytes())
+        with contextlib.suppress(OSError):
+            source.unlink(missing_ok=True)
+        return str(dest_path)
+
     async def _request(
-        self, endpoint: str, payload: dict[str, Any], *, timeout: int
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        *,
+        timeout: int,
+        service_scoped: bool = False,
     ) -> str:
         if self._http is None or self._http.closed:
             self._http = aiohttp.ClientSession()
@@ -97,11 +143,15 @@ class T2IClient:
             raise T2IError(f"无法连接文转图服务 {endpoint}：{exc}") from exc
         if not data or len(data) > MAX_IMAGE_BYTES:
             raise T2IError("文转图服务返回的图片为空或过大")
-        return await asyncio.to_thread(self._write_temp, data)
+        return await asyncio.to_thread(self._write_temp, data, service_scoped)
 
-    def _write_temp(self, data: bytes) -> str:
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
-        fd, path = tempfile.mkstemp(dir=self.temp_dir, prefix="card-", suffix=".png")
+    def _write_temp(self, data: bytes, service_scoped: bool = False) -> str:
+        directory = (
+            (self.temp_dir / "service-cards") if service_scoped else self.temp_dir
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        prefix = "svc-" if service_scoped else "card-"
+        fd, path = tempfile.mkstemp(dir=directory, prefix=prefix, suffix=".png")
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
         return path

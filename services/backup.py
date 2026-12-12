@@ -111,17 +111,79 @@ class BackupService:
 
     # 导出 -------------------------------------------------------------
 
-    async def export(self, settings: dict[str, Any], *, auto: bool = False) -> Path:
+    async def export(
+        self,
+        settings: dict[str, Any],
+        *,
+        auto: bool = False,
+        group_id: str | None = None,
+        include_media: bool = True,
+    ) -> Path:
         async with self._lock:
-            rows = await self.storage.export_rows()
-            media = await self.storage.media_rows()
+            rows = await self.storage.export_rows(group_id=group_id)
+            if include_media:
+                if group_id:
+                    hashes = await self.storage.group_media_hashes(group_id)
+                    media = await self.storage.media_rows(hashes) if hashes else {}
+                else:
+                    media = await self.storage.media_rows()
+            else:
+                media = {}
             prefix = AUTO_PREFIX if auto else MANUAL_PREFIX
-            target = await asyncio.to_thread(
-                self._export_sync, rows, media, settings, prefix
+            suffix = (
+                f"g{group_id}-" if group_id else ("lite-" if not include_media else "")
             )
-            if not auto:
+            target = await asyncio.to_thread(
+                self._export_sync, rows, media, settings, f"{prefix}{suffix}"
+            )
+            if not auto and not group_id:
                 await asyncio.to_thread(self._prune, MANUAL_PREFIX, MANUAL_KEEP)
             return target
+
+    def list_files(self) -> list[dict[str, Any]]:
+        """列出服务端 backups/ 目录下可供下载或删除的备份文件。"""
+        if not self.backups_dir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for path in sorted(
+            self.backups_dir.glob("*.zip"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        ):
+            if path.name.startswith(".") or not path.is_file():
+                continue
+            stat = path.stat()
+            items.append(
+                {
+                    "name": path.name,
+                    "size": stat.st_size,
+                    "modified_at": datetime.fromtimestamp(
+                        stat.st_mtime, UTC
+                    ).isoformat(),
+                    "kind": "auto" if path.name.startswith(AUTO_PREFIX) else "manual",
+                }
+            )
+        return items
+
+    def resolve_file(self, filename: str) -> Path:
+        """安全解析备份文件名，防止目录穿越。"""
+        name = str(filename or "").strip()
+        if (
+            not name
+            or "/" in name
+            or "\\" in name
+            or ".." in name
+            or name.startswith(".")
+            or not name.endswith(".zip")
+        ):
+            raise StorageError("备份文件名无效")
+        target = (self.backups_dir / name).resolve()
+        if self.backups_dir.resolve() not in target.parents or not target.is_file():
+            raise StorageError("备份文件不存在")
+        return target
+
+    def delete_file(self, filename: str) -> None:
+        self.resolve_file(filename).unlink(missing_ok=True)
 
     def _prune(self, prefix: str, keep: int) -> int:
         """按文件名中的时间保留最新的 keep 个；删不掉（如正在下载）的留到下次。"""

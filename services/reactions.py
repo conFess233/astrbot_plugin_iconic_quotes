@@ -1,45 +1,50 @@
-"""表情回应投票：统计每条消息有多少不同成员回应了指定表情。
-
-只依赖“谁在哪条消息上加/减了哪个表情”，不使用事件中的 count 字段，
-因为不同 OneBot 实现对它的含义不一致。票数保存在内存中，重启后重新累计；
-已收录的消息即使再次达到阈值，也会被内容哈希去重。
-"""
+"""表情回应投票：持久化落库计数，支持唯一人数与事件 count 双模式，并保留近期诊断日志。"""
 
 from __future__ import annotations
 
-import time
-from collections import OrderedDict
+from collections import deque
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from typing import Any
+
+from ..utils.timefmt import now_iso
+from .storage import QuoteStorage
 
 VOTE_TTL_SECONDS = 3 * 86400
-MAX_TRACKED_MESSAGES = 5000
-
-
-@dataclass(slots=True)
-class _Votes:
-    updated_at: float
-    voters: dict[str, set[str]] = field(default_factory=dict)
-    triggered: bool = False
+DIAGNOSTIC_LOG_LIMIT = 20
 
 
 class ReactionTracker:
-    """按 (群, 消息) 累计投票，每条消息最多触发一次。"""
+    """持久化表情投票追踪器（SQLite 落盘，重启/热重载不丢票）。"""
 
-    def __init__(self) -> None:
-        self._items: OrderedDict[tuple[str, str], _Votes] = OrderedDict()
+    def __init__(self, storage: QuoteStorage):
+        self.storage = storage
+        self.recent_events: deque[dict[str, Any]] = deque(maxlen=DIAGNOSTIC_LOG_LIMIT)
 
-    def _prune(self, now: float) -> None:
-        while self._items:
-            oldest = next(iter(self._items.values()))
-            if (
-                len(self._items) <= MAX_TRACKED_MESSAGES
-                and now - oldest.updated_at <= VOTE_TTL_SECONDS
-            ):
-                break
-            self._items.popitem(last=False)
+    def note_event(
+        self,
+        *,
+        group_id: str,
+        message_id: str,
+        user_id: str,
+        emojis: Iterable[str],
+        added: bool,
+        event_count: int,
+        outcome: str,
+    ) -> None:
+        self.recent_events.appendleft(
+            {
+                "at": now_iso(),
+                "group_id": group_id,
+                "message_id": message_id,
+                "user_id": user_id,
+                "emojis": sorted(set(emojis)),
+                "added": added,
+                "event_count": event_count,
+                "outcome": outcome,
+            }
+        )
 
-    def apply(
+    async def apply(
         self,
         group_id: str,
         message_id: str,
@@ -48,28 +53,25 @@ class ReactionTracker:
         *,
         added: bool,
         threshold: int,
+        event_count: int = 0,
+        count_mode: str = "unique_voters",
     ) -> int | None:
-        """登记一次回应；刚好首次达到阈值时返回票数，否则返回 None。"""
-        now = time.monotonic()
-        self._prune(now)
-        key = (group_id, message_id)
-        votes = self._items.get(key)
-        if votes is None:
-            if not added:
-                return None
-            votes = _Votes(updated_at=now)
-            self._items[key] = votes
-        self._items.move_to_end(key)
-        votes.updated_at = now
-        emojis = votes.voters.setdefault(user_id, set())
-        if added:
-            emojis.update(emoji_ids)
-        else:
-            emojis.difference_update(emoji_ids)
-        if not emojis:
-            votes.voters.pop(user_id, None)
-        count = len(votes.voters)
-        if votes.triggered or count < threshold:
-            return None
-        votes.triggered = True
-        return count
+        """登记一次表情回应；首次达到阈值时返回有效票数，否则返回 None。"""
+        return await self.storage.apply_reaction_vote(
+            group_id,
+            message_id,
+            user_id,
+            emoji_ids,
+            added=added,
+            threshold=threshold,
+            event_count=event_count,
+            count_mode=count_mode,
+            ttl_seconds=VOTE_TTL_SECONDS,
+        )
+
+    async def prune(self) -> int:
+        return await self.storage.prune_reactions(VOTE_TTL_SECONDS)
+
+    async def diagnostics(self) -> dict[str, Any]:
+        stats = await self.storage.reaction_stats()
+        return {**stats, "recent_events": list(self.recent_events)}

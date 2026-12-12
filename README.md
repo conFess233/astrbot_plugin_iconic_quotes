@@ -7,7 +7,7 @@
 <p align="center">让群友的抽象发言变成经典罢！😋</p>
 
 <p align="center">
-  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-2.1.0-blue" alt="Version 2.1.0"></a>
+  <a href="./CHANGELOG.md"><img src="https://img.shields.io/badge/version-3.0.0-blue" alt="Version 3.0.0"></a>
   <a href="https://github.com/AstrBotDevs/AstrBot"><img src="https://img.shields.io/badge/AstrBot-%3E%3D4.30.0%20%3C5-blue" alt="AstrBot >=4.30.0 <5"></a>
   <img src="https://img.shields.io/badge/platform-OneBot%2011%20%7C%20QQ-blue" alt="OneBot 11 / QQ">
   <a href="./LICENSE.txt"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="AGPL-3.0"></a>
@@ -17,6 +17,7 @@
   <a href="#快速开始">快速开始</a> ·
   <a href="#指令">指令</a> ·
   <a href="#功能说明">功能说明</a> ·
+  <a href="#插件间服务与大模型工具">插件服务与 LLM</a> ·
   <a href="#配置">配置</a> ·
   <a href="#管理页">管理页</a> ·
   <a href="#数据与安全">数据与安全</a>
@@ -26,17 +27,16 @@
 
 ## 功能一览
 
-| 功能 | 说明 |
-| ---- | ---- |
-| **消息收录** | 文字、图片、QQ 表情、商城表情、回复关系和合并转发都能保存 |
-| **随机群典** | 全群或指定成员随机发送，可按关键词搜索，尽量避开最近发过的 |
-| **爆典合集** | 按时间查看某位成员参与的全部群典，支持分页和嵌套转发 |
-| **图片卡片** | 把纯文字或图片记录渲染成纸面或墨色的引用卡片 |
-| **统计排行** | 群内参与排行、收录排行和个人统计 |
-| **戳一戳** | 戳机器人随机获取一条群典（默认关闭） |
-| **定时任务** | 每日一典、那年今日和自动备份（默认关闭） |
-| **投票收录** | 消息收到足够多的表情回应后自动收录（默认关闭） |
-| **管理页** | 在 AstrBot 后台查看、删除、备份和检查数据 |
+| 功能                    | 说明                                                                                               |
+| ----------------------- | -------------------------------------------------------------------------------------------------- |
+| **消息收录与连录**      | 保存文字、图片、QQ/商城表情、回复关系、QQ 分享卡片与合并转发；支持 `+N/-N [同人] [#标签]` 快捷连录 |
+| **多维检索**            | 支持空格多词 AND 搜索、双人同框 `@A @B`、按昵称查人、`#标签`、精选、最新、热门与摘要列表           |
+| **爆典合集**            | 默认最新在前、超页直接发第 1 页并提示下一页，支持展示级图片缩放与同图复用                          |
+| **卡片与聊天长图**      | 内置 `paper`/`ink`/`modern`/`bubble` 四套预设，支持回复块/贴纸出卡与短转发气泡长图                 |
+| **互动玩法**            | 群典猜猜看（谁说的）匿名出题与积分榜、月度典报卡片、引用回执快捷撤回与加星精选                     |
+| **定时与投票**          | 每日一典、那年今日、随机考古、自动月报、自动备份与 SQLite 持久化表情回应投票                       |
+| **插件服务与 LLM**      | 向其他插件提供 5 项 AstrBot 4.30.4+ 插件间服务，并为宿主大模型注册单工具 `iconic_quotes`           |
+| **管理页（WebUI 2.0）** | 5 模块悬浮岛（记录/看板/配置/备份/审计），支持回收站 5 秒撤销、在线编辑、媒体瘦身与重复巡检        |
 
 ## 快速开始
 
@@ -95,21 +95,26 @@ python -m pip install -r requirements.txt
 
 示例使用默认唤醒前缀 `/`；改过前缀时，换成你配置的前缀即可。
 
-| 指令 | 作用 |
-| ---- | ---- |
-| `/添加群典` | 收录引用的消息或合并转发 |
-| `/群典` | 随机发送当前群的群典 |
-| `/群典 <关键词>` | 随机发送全群包含关键词的群典 |
-| `/群典 #记录ID` | 发送指定记录，ID 至少 4 位 |
-| `/群典 @某人` | 随机发送指定成员的群典 |
-| `/群典 @某人 <关键词>` | 随机发送该成员本人说过、包含关键词的群典 |
-| `/爆典 @某人 [页码]` | 按时间查看该成员参与的全部群典 |
-| `/群典 info` | 查看当前群的汇总统计 |
-| `/群典 info @某人` | 查看指定成员的个人统计 |
-| `/群典 排行` | 查看参与排行和收录排行 |
-| `/群典 help` | 查看帮助，也可以用 `/群典 帮助` |
-| `/删除群典 <文字或 #记录ID>` | 预览待删除的记录，并开启 60 秒确认窗口 |
-| `/确认删除` | 删除自己最近一次预览的记录 |
+| 指令                                               | 作用                                                          |
+| -------------------------------------------------- | ------------------------------------------------------------- |
+| `/添加群典 [#标签]`                                | 收录引用的消息或合并转发，可附加标签                          |
+| `/添加群典 +N/-N [同人] [#标签]`                   | 以引用消息为锚点向后/向前连录 N 条群历史消息合成转发          |
+| `/群典`                                            | 随机发送当前群的群典                                          |
+| `/群典 <关键词1 关键词2>`                          | 全群多词 AND 随机搜索                                         |
+| `/群典 搜 <关键词>`                                | 列出匹配群典摘要与短 ID                                       |
+| `/群典 #记录ID` / `/群典 #标签`                    | 按记录 ID（至少 4 位）或标签查询                              |
+| `/群典 @某人 [关键词]`                             | 随机发送指定成员的群典                                        |
+| `/群典 @甲 @乙 [关键词]`                           | 随机发送两位成员共同参与的同框群典                            |
+| `/群典 查 <昵称> [关键词]`                         | 免 @ 按群名片或别名查人                                       |
+| `/群典 最新 [N]` / `/群典 热门 [N]` / `/群典 精选` | 查看最新收录、热门播放排行或典中典精选                        |
+| `/群典 图 #记录ID`                                 | 将普通记录或短合并转发渲染为卡片/聊天长图发送                 |
+| `/群典 猜猜` / `谁说的` / `/群典 猜猜 排行`        | 发起匿名猜猜看竞猜并查看鉴典大师排行                          |
+| `/群典 月报 [YYYY-MM]`                             | 生成本群或 `@某人` 的月度典报卡片                             |
+| `/爆典 @某人 [页码]` / `/爆典 <昵称> [页码]`       | 分页查看某位成员参与的全部群典（默认最新在前并直接发首页）    |
+| `/群典 info [@某人]` / `/群典 排行`                | 查看整群或个人统计与排行榜                                    |
+| `/群典 help`                                       | 查看帮助（支持卡片或文字）                                    |
+| 引用机器人回执发送 `撤回` / `精选`                 | 快捷撤回刚收录的记录（收录者 180 秒内或管理员）或切换精选加星 |
+| `/删除群典 <文字或 #记录ID>` & `/确认删除`         | 预览待删除的记录，并在 60 秒内确认移入回收站                  |
 
 **不加前缀也能用：** 除了两个删除指令，上面的指令都可以去掉前缀直接发送，比如 `群典`、`群典 @某人`、`爆典 @某人`。这些关键词可以在配置里修改或关闭，关闭后带前缀的指令仍然可用。
 
@@ -156,13 +161,13 @@ python -m pip install -r requirements.txt
 
 ### 发送方式
 
-| 内容 | 发送方式 | 发送失败时 |
-| ---- | -------- | ---------- |
-| 单条文字 | `“金句内容”——发送者` | |
-| 图片卡片 | 头像、正文、群昵称和记录时间 | 改为文字发送 |
-| 多条记录 | 聚合为合并转发，节点使用原发送者的 QQ 和昵称 | |
-| 原始合并转发 | 优先原样嵌入 | 展开为扁平合集，商城表情必要时降级为图片 |
-| 回复关系 | 优先使用 QQ 原生回复 | 拆为被回复节点和回复节点 |
+| 内容         | 发送方式                                     | 发送失败时                               |
+| ------------ | -------------------------------------------- | ---------------------------------------- |
+| 单条文字     | `“金句内容”——发送者`                         |                                          |
+| 图片卡片     | 头像、正文、群昵称和记录时间                 | 改为文字发送                             |
+| 多条记录     | 聚合为合并转发，节点使用原发送者的 QQ 和昵称 |                                          |
+| 原始合并转发 | 优先原样嵌入                                 | 展开为扁平合集，商城表情必要时降级为图片 |
+| 回复关系     | 优先使用 QQ 原生回复                         | 拆为被回复节点和回复节点                 |
 
 - 含 QQ 表情、商城表情或回复快照的记录不走卡片，直接按原消息发送，避免内容丢失。
 - 爆典遇到缺失的媒体时保留其余内容，并用 `[图片资源缺失]` 或 `[表情资源缺失]` 占位。
@@ -216,56 +221,56 @@ docker run -itd -p 8999:8999 soulter/astrbot-t2i-service:latest
 <details>
 <summary><b>触发与发送</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `add_keyword_enabled` | `true` | 启用添加关键词 |
-| `add_keywords` | `添加群典` | 添加关键词列表 |
-| `query_keyword_enabled` | `true` | 启用查询关键词 |
-| `query_keywords` | `群典` | 查询关键词列表 |
-| `max_query_keyword_chars` | `100` | 搜索关键词的长度上限 |
-| `send_count` | `1` | 每次最多发送的记录数，范围 1～10 |
-| `random_send_count` | `false` | 在 1 到 `send_count` 之间随机决定发送数量 |
-| `send_mode` | `text` | 单条发送方式：`text` 或 `card` |
-| `aggregate_multiple` | `true` | 将多条普通记录聚合为合并转发 |
-| `anti_repeat_window` | `50` | 随机抽取时避开最近发送的条数，范围 0～1000，`0` 为纯随机；避开数量不超过候选的一半 |
-| `forward_hint_nodes` | `true` | 合并转发开头加入“群典存档回放”“引用丢失提示”节点；爆典标题与页码始终保留 |
-| `allow_bot_authors` | `false` | 允许手动引用或合并转发收录机器人作者 |
+| 配置键                    | 默认值     | 作用                                                                               |
+| ------------------------- | ---------- | ---------------------------------------------------------------------------------- |
+| `add_keyword_enabled`     | `true`     | 启用添加关键词                                                                     |
+| `add_keywords`            | `添加群典` | 添加关键词列表                                                                     |
+| `query_keyword_enabled`   | `true`     | 启用查询关键词                                                                     |
+| `query_keywords`          | `群典`     | 查询关键词列表                                                                     |
+| `max_query_keyword_chars` | `100`      | 搜索关键词的长度上限                                                               |
+| `send_count`              | `1`        | 每次最多发送的记录数，范围 1～10                                                   |
+| `random_send_count`       | `false`    | 在 1 到 `send_count` 之间随机决定发送数量                                          |
+| `send_mode`               | `text`     | 单条发送方式：`text` 或 `card`                                                     |
+| `aggregate_multiple`      | `true`     | 将多条普通记录聚合为合并转发                                                       |
+| `anti_repeat_window`      | `50`       | 随机抽取时避开最近发送的条数，范围 0～1000，`0` 为纯随机；避开数量不超过候选的一半 |
+| `forward_hint_nodes`      | `true`     | 合并转发开头加入“群典存档回放”“引用丢失提示”节点；爆典标题与页码始终保留           |
+| `allow_bot_authors`       | `false`    | 允许手动引用或合并转发收录机器人作者                                               |
 
 </details>
 
 <details>
 <summary><b>戳一戳</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `poke_enabled` | `false` | 启用戳一戳群典 |
-| `poke_send_count` | `1` | 发送条数，范围 1～10；记录不重复，不足时只发送已有记录 |
-| `poke_send_mode` | `text` | `text` 沿用合并转发配置，`card` 逐条生成卡片 |
+| 配置键            | 默认值  | 作用                                                   |
+| ----------------- | ------- | ------------------------------------------------------ |
+| `poke_enabled`    | `false` | 启用戳一戳群典                                         |
+| `poke_send_count` | `1`     | 发送条数，范围 1～10；记录不重复，不足时只发送已有记录 |
+| `poke_send_mode`  | `text`  | `text` 沿用合并转发配置，`card` 逐条生成卡片           |
 
 </details>
 
 <details>
 <summary><b>爆典</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `burst_keyword_enabled` | `true` | 启用爆典关键词 |
-| `burst_keywords` | `爆典` | 爆典关键词列表 |
-| `burst_page_size` | `50` | 每页记录数，范围 1～100 |
-| `burst_time_mode` | `text` | `text` 独立节点、实验性 `native` 或 `none` |
+| 配置键                  | 默认值 | 作用                                       |
+| ----------------------- | ------ | ------------------------------------------ |
+| `burst_keyword_enabled` | `true` | 启用爆典关键词                             |
+| `burst_keywords`        | `爆典` | 爆典关键词列表                             |
+| `burst_page_size`       | `50`   | 每页记录数，范围 1～100                    |
+| `burst_time_mode`       | `text` | `text` 独立节点、实验性 `native` 或 `none` |
 
 </details>
 
 <details>
 <summary><b>帮助消息</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `help_enabled` | `true` | 启用主动帮助和参数错误后的用法提示 |
-| `help_keywords` | `help`、`帮助` | `/群典` 与查询关键词后的帮助子关键词 |
-| `help_send_mode` | `card` | `card` 图片卡片（失败时改为文字）或 `text` 文字 |
-| `help_overview_template` | 见配置页 | 主动帮助模板；留空时组合各操作模板 |
-| `help_*_template` | 见配置页 | 各操作用法；留空可单独关闭对应提示 |
+| 配置键                   | 默认值         | 作用                                            |
+| ------------------------ | -------------- | ----------------------------------------------- |
+| `help_enabled`           | `true`         | 启用主动帮助和参数错误后的用法提示              |
+| `help_keywords`          | `help`、`帮助` | `/群典` 与查询关键词后的帮助子关键词            |
+| `help_send_mode`         | `card`         | `card` 图片卡片（失败时改为文字）或 `text` 文字 |
+| `help_overview_template` | 见配置页       | 主动帮助模板；留空时组合各操作模板              |
+| `help_*_template`        | 见配置页       | 各操作用法；留空可单独关闭对应提示              |
 
 模板支持 `{add_keywords}`、`{query_keywords}`、`{burst_keywords}`、`{burst_page_size}` 和 `{max_query_keyword_chars}`。关闭某类关键词后，总帮助会隐藏对应的关键词说明。
 
@@ -276,17 +281,17 @@ docker run -itd -p 8999:8999 soulter/astrbot-t2i-service:latest
 
 每项操作可选择 `bot_admin`、`owner`、`admin`、`member` 或 `everyone`。
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `add_roles` | `everyone` | 添加权限 |
-| `query_roles` | `everyone` | 查询权限 |
-| `burst_roles` | `member` | 爆典权限 |
-| `info_roles` | `everyone` | 统计和排行权限 |
-| `delete_roles` | `bot_admin` | 删除权限 |
-| `help_roles` | `everyone` | 主动查看帮助的权限 |
-| `group_blacklist` / `group_whitelist` | 空 | 限制可使用插件的群 |
-| `user_blacklist` / `user_whitelist` | 空 | 限制可调用插件的用户 |
-| `excluded_author_ids` | 空 | 禁止指定 QQ 用户的消息被收录 |
+| 配置键                                | 默认值      | 作用                         |
+| ------------------------------------- | ----------- | ---------------------------- |
+| `add_roles`                           | `everyone`  | 添加权限                     |
+| `query_roles`                         | `everyone`  | 查询权限                     |
+| `burst_roles`                         | `member`    | 爆典权限                     |
+| `info_roles`                          | `everyone`  | 统计和排行权限               |
+| `delete_roles`                        | `bot_admin` | 删除权限                     |
+| `help_roles`                          | `everyone`  | 主动查看帮助的权限           |
+| `group_blacklist` / `group_whitelist` | 空          | 限制可使用插件的群           |
+| `user_blacklist` / `user_whitelist`   | 空          | 限制可调用插件的用户         |
+| `excluded_author_ids`                 | 空          | 禁止指定 QQ 用户的消息被收录 |
 
 黑名单优先于白名单。
 
@@ -297,94 +302,121 @@ docker run -itd -p 8999:8999 soulter/astrbot-t2i-service:latest
 <details>
 <summary><b>容量与内容限制</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `max_records_per_group` | `5000` | 每个群的最大记录数 |
-| `max_media_mb` | `2048` | 群典图片与头像缓存的合计容量上限 |
-| `max_image_mb` | `10` | 单张图片或贴纸的大小上限 |
-| `max_images_per_record` | `9` | 单条普通消息的图片与贴纸数量上限 |
-| `max_images_per_forward` | `50` | 单个合并转发（含子转发和回复快照）的图片与贴纸数量上限 |
-| `max_forward_nodes` | `100` | 单个合并转发的节点上限 |
-| `max_text_chars` | `5000` | 单条消息或单个节点的字符上限 |
-| `max_forward_text_chars` | `50000` | 合并转发及回复链的累计字符上限 |
-| `max_reply_depth` | `3` | 回复快照深度，范围 1～10 |
-| `max_nested_forward_depth` | `3` | 嵌套合并转发深度，范围 1～10 |
-| `delete_preview_limit` | `20` | 指令删除一次最多预览的记录数 |
-| `audit_limit` | `10000` | 删除审计最多保留的条数 |
+| 配置键                     | 默认值  | 作用                                                   |
+| -------------------------- | ------- | ------------------------------------------------------ |
+| `max_records_per_group`    | `5000`  | 每个群的最大记录数                                     |
+| `max_media_mb`             | `2048`  | 群典图片与头像缓存的合计容量上限                       |
+| `max_image_mb`             | `10`    | 单张图片或贴纸的大小上限                               |
+| `max_images_per_record`    | `9`     | 单条普通消息的图片与贴纸数量上限                       |
+| `max_images_per_forward`   | `50`    | 单个合并转发（含子转发和回复快照）的图片与贴纸数量上限 |
+| `max_forward_nodes`        | `100`   | 单个合并转发的节点上限                                 |
+| `max_text_chars`           | `5000`  | 单条消息或单个节点的字符上限                           |
+| `max_forward_text_chars`   | `50000` | 合并转发及回复链的累计字符上限                         |
+| `max_reply_depth`          | `3`     | 回复快照深度，范围 1～10                               |
+| `max_nested_forward_depth` | `3`     | 嵌套合并转发深度，范围 1～10                           |
+| `delete_preview_limit`     | `20`    | 指令删除一次最多预览的记录数                           |
+| `audit_limit`              | `10000` | 删除审计最多保留的条数                                 |
 
 </details>
 
 <details>
 <summary><b>定时任务</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `daily_quote_enabled` | `false` | 启用每日一典 |
-| `daily_quote_time` | `09:00` | 每日一典发送时间，格式为 `HH:MM` |
-| `on_this_day_enabled` | `false` | 启用那年今日 |
-| `on_this_day_time` | `09:30` | 那年今日发送时间，格式为 `HH:MM` |
-| `on_this_day_count` | `3` | 那年今日最多发送条数，范围 1～10 |
-| `auto_backup_enabled` | `false` | 启用自动备份（只有全局配置） |
-| `auto_backup_interval_hours` | `24` | 自动备份间隔，范围 1～720 小时 |
-| `auto_backup_keep` | `7` | 保留最新的几份自动备份，手动导出的文件不受影响 |
+| 配置键                       | 默认值  | 作用                                           |
+| ---------------------------- | ------- | ---------------------------------------------- |
+| `daily_quote_enabled`        | `false` | 启用每日一典                                   |
+| `daily_quote_time`           | `09:00` | 每日一典发送时间，格式为 `HH:MM`               |
+| `on_this_day_enabled`        | `false` | 启用那年今日                                   |
+| `on_this_day_time`           | `09:30` | 那年今日发送时间，格式为 `HH:MM`               |
+| `on_this_day_count`          | `3`     | 那年今日最多发送条数，范围 1～10               |
+| `auto_backup_enabled`        | `false` | 启用自动备份（只有全局配置）                   |
+| `auto_backup_interval_hours` | `24`    | 自动备份间隔，范围 1～720 小时                 |
+| `auto_backup_keep`           | `7`     | 保留最新的几份自动备份，手动导出的文件不受影响 |
 
 </details>
 
 <details>
 <summary><b>表情回应投票</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `reaction_capture_enabled` | `false` | 启用投票收录 |
-| `reaction_capture_threshold` | `5` | 所需人数 |
-| `reaction_capture_emoji_ids` | 空 | 参与投票的表情 ID，留空表示任意表情 |
+| 配置键                       | 默认值  | 作用                                |
+| ---------------------------- | ------- | ----------------------------------- |
+| `reaction_capture_enabled`   | `false` | 启用投票收录                        |
+| `reaction_capture_threshold` | `5`     | 所需人数                            |
+| `reaction_capture_emoji_ids` | 空      | 参与投票的表情 ID，留空表示任意表情 |
 
 </details>
 
 <details>
 <summary><b>冷却与重试</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `global_cooldown_ms` | `1000` | 每个群在操作后的冷却时间，各群互不影响；没有权限的调用不占用冷却 |
-| `cooldown_message` | `群典功能冷却中...` | 冷却期间的回复内容 |
-| `send_retry_count` | `2` | 发送失败后的额外重试次数 |
-| `send_retry_delay_ms` | `500` | 每次重试之间的固定延迟 |
-| `retry_on_ambiguous_failure` | `false` | 是否重试超时等结果不明确的失败 |
-| `nested_forward_fallback_message` | 见配置页 | 原生多层发送明确失败后的降级提示 |
-| `nested_forward_unknown_message` | 见配置页 | 发送结果未知且不降级时的提示 |
+| 配置键                            | 默认值              | 作用                                                             |
+| --------------------------------- | ------------------- | ---------------------------------------------------------------- |
+| `global_cooldown_ms`              | `1000`              | 每个群在操作后的冷却时间，各群互不影响；没有权限的调用不占用冷却 |
+| `cooldown_message`                | `群典功能冷却中...` | 冷却期间的回复内容                                               |
+| `send_retry_count`                | `2`                 | 发送失败后的额外重试次数                                         |
+| `send_retry_delay_ms`             | `500`               | 每次重试之间的固定延迟                                           |
+| `retry_on_ambiguous_failure`      | `false`             | 是否重试超时等结果不明确的失败                                   |
+| `nested_forward_fallback_message` | 见配置页            | 原生多层发送明确失败后的降级提示                                 |
+| `nested_forward_unknown_message`  | 见配置页            | 发送结果未知且不降级时的提示                                     |
 
 </details>
 
 <details>
 <summary><b>卡片与头像</b></summary>
 
-| 配置键 | 默认值 | 作用 |
-| ------ | ------ | ---- |
-| `card_t2i_endpoint` | 空 | 文转图服务；留空使用 AstrBot 的设置，可填本地部署地址 |
-| `card_t2i_timeout_s` | `30` | 单独配置的文转图服务超时，范围 5～120 秒 |
-| `card_theme` | `light` | 主题：`light` 纸面、`dark` 墨色 |
-| `card_scale` | `high` | 清晰度：`normal` / `high` / `ultra`（1.0 / 1.3 / 1.8 倍） |
-| `card_width` | `960` | 卡片宽度（px），字号与留白随宽度等比缩放 |
-| `card_auto_height` | `true` | 高度随内容变化；关闭后不低于最小高度 |
-| `card_min_height` | `480` | 最小高度（px） |
-| `card_max_height` | `2400` | 超过时自动分页，内容不会被裁切 |
-| `card_custom_css` | 空 | 追加在默认样式后的 CSS；不允许 `@import`、`url()` 或其他外部资源 |
-| `localize_avatars` | `false` | 将卡片和后台使用的头像缓存到本地 |
-| `avatar_cache_ttl_days` | `7` | 头像缓存有效天数，`0` 表示永久有效 |
+| 配置键                  | 默认值  | 作用                                                             |
+| ----------------------- | ------- | ---------------------------------------------------------------- |
+| `card_t2i_endpoint`     | 空      | 文转图服务；留空使用 AstrBot 的设置，可填本地部署地址            |
+| `card_t2i_timeout_s`    | `30`    | 单独配置的文转图服务超时，范围 5～120 秒                         |
+| `card_theme`            | `light` | 主题：`light` 纸面、`dark` 墨色                                  |
+| `card_scale`            | `high`  | 清晰度：`normal` / `high` / `ultra`（1.0 / 1.3 / 1.8 倍）        |
+| `card_width`            | `960`   | 卡片宽度（px），字号与留白随宽度等比缩放                         |
+| `card_auto_height`      | `true`  | 高度随内容变化；关闭后不低于最小高度                             |
+| `card_min_height`       | `480`   | 最小高度（px）                                                   |
+| `card_max_height`       | `2400`  | 超过时自动分页，内容不会被裁切                                   |
+| `card_custom_css`       | 空      | 追加在默认样式后的 CSS；不允许 `@import`、`url()` 或其他外部资源 |
+| `localize_avatars`      | `false` | 将卡片和后台使用的头像缓存到本地                                 |
+| `avatar_cache_ttl_days` | `7`     | 头像缓存有效天数，`0` 表示永久有效                               |
 
 </details>
 
+## 插件间服务与大模型工具
+
+### 插件间服务（AstrBot 4.30.4+）
+
+提供方插件 ID：`confess233/astrbot_plugin_iconic_quotes`（在 4.30.0–4.30.3 上运行时自动跳过服务注册，不影响插件本体功能）。所有契约位于 `service_protocol.py`，类型存根位于 `contract/<service-id>/__init__.pyi`。
+
+| 服务 ID         | 用途                                                               | 核心方法                                                                                                      |
+| --------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `quotes-query`  | 只读查询与统计（自动群隔离与排除作者过滤）                         | `search_quotes`、`random_quote`、`get_quote`、`get_group_stats`、`get_user_stats`、`get_ranking`、`list_tags` |
+| `quotes-card`   | 群典卡片与聊天长图渲染（输出到 `tmp/service-cards/` 保留 10 分钟） | `render_record`、`render_quote`                                                                               |
+| `quotes-events` | 登记型生命周期事件订阅（后台回调 `on_quote_event`）                | `subscribe`、`unsubscribe`（支持 `quote.added`/`deleted`/`restored`/`starred`）                               |
+| `avatar-cache`  | 共享 160x160 本地 QQ 头像缓存                                      | `get_avatar_path`、`prefetch_avatars`                                                                         |
+| `quotes-ingest` | 受控外部写入（需开启 `service_ingest_enabled`，支持白名单）        | `submit_quote`                                                                                                |
+
+```python
+service = await self.context.service.require(
+    plugin_id="confess233/astrbot_plugin_iconic_quotes",
+    service_id="quotes-query",
+)
+quotes = await service.random_quote(group_id="123456", count=1)
+```
+
+### llm_tool `iconic_quotes`
+
+默认开启（可通过 `llm_tool_enabled` 按全局或群关闭）。单工具通过 `action` 切换 8 种只读查询（`random`、`search`、`user`、`pair`、`ranking`、`stats`、`tags`、`recent`），严格限定当前群且过滤软删除与排除作者。
+
 ## 管理页
 
-插件详情页中的“群典管理”复用 AstrBot Dashboard 的端口和认证，无需单独部署。页面跟随 Dashboard 的明暗主题，窄屏和键盘都能操作。
+插件详情页中的“群典管理”复用 AstrBot Dashboard 的端口和认证，无需单独部署。页面跟随 Dashboard 的明暗主题，支持 5 模块悬浮岛导航：
 
-| 页面 | 可以做什么 |
-| ---- | ---------- |
-| **记录** | 按群分页、搜索和筛选；查看正文、图片、回复快照和转发层级；单条或批量删除，或删除转发中的单个节点；预览卡片 |
-| **配置** | 全局配置、群聊覆盖和高级 JSON 共用一份草稿，右侧列出全部改动；可用未保存的草稿预览帮助卡片和群典卡片 |
-| **备份** | 导出 ZIP；按“上传 → 预检 → 确认影响 → 写入”合并导入，可选择同时恢复配置；运行完整性检查；清理头像缓存 |
-| **审计** | 按群号、操作者和来源筛选全部删除记录 |
+| 页面     | 可以做什么                                                                                                                                                            |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **记录** | 有效记录/回收站切换；按作者、标签、类型、图片、精选与排序多维筛选；查看转发内嵌图与时间；在线编辑备注/标签/修正占位作者 QQ；下载卡片 PNG、一键发群与 5 秒可撤销软删除 |
+| **看板** | 查看核心 KPI、月度收录趋势、24 小时活跃时段、上典 Top 10、收录 Top 5、热门播放榜与可点击标签云                                                                        |
+| **配置** | 由 `/config/schema` 动态渲染，支持基础/高级分层、群聊覆盖、作者别名影响预览、旧 1.x CSS 诊断迁移与 4 套卡片预设实时预览                                               |
+| **备份** | 单群/全群与含媒体/纯库导出；服务端备份文件列表下载清理；分步合并导入；完整性检查；存量静态大图瘦身；疑似重复巡检；服务与表情投票实时诊断                              |
+| **审计** | 按群号、操作者和来源（指令、快捷撤回、管理页、节点、回收站清理、外部服务）筛选审计日志                                                                                |
 
 - 删除记录和清空头像缓存无法撤销，执行前会要求确认并写明数量。
 - 刷新数据会放弃未保存的配置草稿，执行前同样会确认。

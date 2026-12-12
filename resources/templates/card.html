@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="zh-CN" class="theme-{{ theme }}">
+<html lang="zh-CN" class="theme-{{ theme }} preset-{{ preset }}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width={{ width }}">
 <style>
-/* 群典默认卡片：纸面 / 墨色两种主题；尺寸随 width 等比缩放（1em = width / 40）。 */
+/* 群典卡片：支持 paper / ink / modern / bubble 四套预设与明暗主题；尺寸随 width 等比缩放。 */
 :root {
   --paper: #f5efe4;
   --paper-edge: #e9e0cf;
@@ -15,8 +15,9 @@
   --accent-soft: rgba(181, 83, 45, .10);
   --rule: rgba(43, 38, 32, .14);
   --frame: rgba(43, 38, 32, .06);
+  --reply-bg: rgba(43, 38, 32, .05);
 }
-.theme-dark {
+.theme-dark, .preset-ink {
   --paper: #1d1b19;
   --paper-edge: #2a2724;
   --ink: #efe7da;
@@ -26,6 +27,55 @@
   --accent-soft: rgba(227, 137, 94, .12);
   --rule: rgba(239, 231, 218, .14);
   --frame: rgba(239, 231, 218, .05);
+  --reply-bg: rgba(239, 231, 218, .06);
+}
+.preset-modern {
+  --paper: #f8f7ff;
+  --paper-edge: #edeafd;
+  --ink: #272336;
+  --ink-soft: #69637a;
+  --ink-faint: #9690a8;
+  --accent: #5c51d6;
+  --accent-soft: rgba(92, 81, 214, .11);
+  --rule: rgba(92, 81, 214, .16);
+  --frame: rgba(92, 81, 214, .10);
+  --reply-bg: rgba(92, 81, 214, .06);
+}
+.theme-dark.preset-modern {
+  --paper: #181724;
+  --paper-edge: #232136;
+  --ink: #eeecfb;
+  --ink-soft: #aca7c4;
+  --ink-faint: #7a7494;
+  --accent: #9086f6;
+  --accent-soft: rgba(144, 134, 246, .16);
+  --rule: rgba(144, 134, 246, .20);
+  --frame: rgba(144, 134, 246, .12);
+  --reply-bg: rgba(144, 134, 246, .10);
+}
+.preset-bubble {
+  --paper: #f1f3f6;
+  --paper-edge: #ffffff;
+  --ink: #1e222a;
+  --ink-soft: #6c7382;
+  --ink-faint: #9aa1b0;
+  --accent: #3d6cf2;
+  --accent-soft: rgba(61, 108, 242, .11);
+  --rule: rgba(30, 34, 42, .10);
+  --frame: rgba(30, 34, 42, .06);
+  --reply-bg: rgba(30, 34, 42, .05);
+}
+.theme-dark.preset-bubble {
+  --paper: #14171d;
+  --paper-edge: #1f242e;
+  --ink: #ebedf2;
+  --ink-soft: #9aa2b2;
+  --ink-faint: #6c7484;
+  --accent: #6c92ff;
+  --accent-soft: rgba(108, 146, 255, .14);
+  --rule: rgba(235, 237, 242, .10);
+  --frame: rgba(235, 237, 242, .06);
+  --reply-bg: rgba(235, 237, 242, .06);
 }
 * { box-sizing: border-box; margin: 0; padding: 0; }
 html, body { width: {{ width }}px; background: var(--paper); }
@@ -39,35 +89,58 @@ body {
   position: relative;
   width: {{ width }}px;
   {% if min_height %}min-height: {{ min_height }}px;{% endif %}
-  padding: 3.4rem 3.4rem 2.6rem;
+  padding: 3.1rem 3.2rem 2.4rem;
   background: var(--paper);
 }
-/* 内框细线：只做克制的装饰 */
 .card::before {
   content: "";
   position: absolute;
-  inset: 1.1em;
+  inset: 1.05em;
   border: 1px solid var(--frame);
-  border-radius: .6em;
+  border-radius: .65em;
   pointer-events: none;
 }
+.preset-modern .card { padding: 2.6rem 2.8rem 2.1rem; }
+.preset-bubble .card { padding: 2.3rem 2.6rem 2rem; }
+.preset-bubble .card::before { display: none; }
 .mark {
   position: absolute;
-  top: 1.5rem;
-  left: 3.05rem;
+  top: 1.4rem;
+  left: 2.9rem;
   font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
-  font-size: 6rem;
+  font-size: 5.6rem;
   line-height: 1;
   color: var(--accent);
   opacity: .2;
   user-select: none;
 }
-/* 撑满内容区宽度，避免部分文转图环境把文字块收窄到一半 */
+.preset-bubble .mark { display: none; }
+.reply-box {
+  position: relative;
+  margin-bottom: 1.1rem;
+  padding: .75rem 1rem;
+  border-left: .22rem solid var(--accent);
+  border-radius: 0 .45rem .45rem 0;
+  background: var(--reply-bg);
+}
+.reply-who {
+  font-size: .78rem;
+  font-weight: 700;
+  color: var(--accent);
+  margin-bottom: .25rem;
+}
+.reply-text {
+  font-size: .88rem;
+  line-height: 1.55;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
 .quote {
   position: relative;
   display: block;
   width: 100%;
-  margin-top: 1.6rem;
+  margin-top: 1.4rem;
   font-family: "Noto Serif CJK SC", "Source Han Serif SC", "Songti SC", "STSong", Georgia, serif;
   white-space: pre-wrap;
   word-break: normal;
@@ -76,6 +149,16 @@ body {
   letter-spacing: .02em;
   color: var(--ink);
 }
+.preset-modern .quote, .preset-bubble .quote {
+  font-family: "Noto Sans CJK SC", "Source Han Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif;
+  margin-top: .8rem;
+}
+.preset-bubble .bubble-body {
+  padding: 1.35rem 1.55rem;
+  border-radius: .35rem 1.1rem 1.1rem 1.1rem;
+  background: var(--paper-edge);
+  border: 1px solid var(--rule);
+}
 .size-xl .quote { font-size: 2.15em; line-height: 1.55; font-weight: 600; }
 .size-lg .quote { font-size: 1.6em; line-height: 1.7; font-weight: 600; }
 .size-md .quote { font-size: 1.22em; line-height: 1.8; font-weight: 500; }
@@ -83,7 +166,7 @@ body {
 .images {
   display: grid;
   gap: .55em;
-  margin-top: 1.5em;
+  margin-top: 1.4em;
 }
 .images.n1 { grid-template-columns: 1fr; }
 .images.n2, .images.n4 { grid-template-columns: repeat(2, 1fr); }
@@ -99,12 +182,26 @@ body {
 .images.n1 img { max-height: 30em; object-fit: contain; }
 .images.n2 img, .images.n3 img, .images.n4 img { aspect-ratio: 1; }
 .only-images .images { margin-top: 0; }
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .4rem;
+  margin-top: 1rem;
+}
+.tags span {
+  padding: .16rem .6rem;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: .72rem;
+  font-weight: 600;
+}
 .footer {
   display: flex;
   align-items: center;
   gap: .85em;
-  margin-top: 2.1em;
-  padding-top: 1.25em;
+  margin-top: 1.9em;
+  padding-top: 1.15em;
   border-top: 1px solid var(--rule);
 }
 .avatar {
@@ -133,7 +230,12 @@ body {
   gap: .45em;
   font-size: .72em;
   color: var(--ink-faint);
-  letter-spacing: .12em;
+  letter-spacing: .08em;
+}
+.badge .rid {
+  font-family: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+  font-size: .95em;
+  color: var(--ink-soft);
 }
 .badge b {
   display: inline-block;
@@ -142,23 +244,27 @@ body {
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 700;
-  letter-spacing: .2em;
+  letter-spacing: .18em;
 }
 {{ custom_css }}
 </style>
 </head>
 <body>
-<article class="card size-{{ size }}{% if not text %} only-images{% endif %}">
-  {% if text %}<div class="mark">“</div>
-  <div class="quote">{{ text }}</div>{% endif %}
-  {% if images %}<div class="images n{{ images|length if images|length < 4 else 4 }}">{% for image in images %}<img src="{{ image }}">{% endfor %}</div>{% endif %}
+<article class="card size-{{ size }}{% if not text and not reply %} only-images{% endif %}">
+  <div class="bubble-body">
+    {% if reply %}<div class="reply-box"><div class="reply-who">回复 {{ reply.author }}</div><div class="reply-text">{{ reply.text }}</div></div>{% endif %}
+    {% if text %}<div class="mark">“</div>
+    <div class="quote">{{ text }}</div>{% endif %}
+    {% if images %}<div class="images n{{ images|length if images|length < 4 else 4 }}">{% for image in images %}<img src="{{ image }}">{% endfor %}</div>{% endif %}
+    {% if tags %}<div class="tags">{% for tag in tags %}<span>#{{ tag }}</span>{% endfor %}</div>{% endif %}
+  </div>
   <footer class="footer">
     {% if avatar %}<img class="avatar" src="{{ avatar }}">{% endif %}
     <div class="who">
       <div class="name">{{ nickname }}</div>
       <div class="time">{{ recorded_at }}</div>
     </div>
-    <div class="badge">{% if pages > 1 %}<span>{{ page }} / {{ pages }}</span>{% endif %}<b>群典</b></div>
+    <div class="badge">{% if short_id %}<span class="rid">#{{ short_id }}</span>{% endif %}{% if pages > 1 %}<span>{{ page }} / {{ pages }}</span>{% endif %}<b>{{ badge_text or '群典' }}</b></div>
   </footer>
 </article>
 </body>

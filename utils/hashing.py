@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import unicodedata
@@ -27,6 +28,21 @@ def normalize_text(value: str) -> str:
 def normalize_search(value: str) -> str:
     """规范化不区分大小写的删除搜索文本。"""
     return normalize_text(value).casefold()
+
+
+def split_search_terms(value: str) -> list[str]:
+    """将搜索短语按空白拆分为规范化多词列表（用于多词 AND 检索）。"""
+    return [term for term in normalize_search(value).split() if term]
+
+
+def text_similarity(left: str, right: str) -> float:
+    """计算两段规范化文本的相似度，范围 0.0 到 1.0。"""
+    a, b = normalize_search(left), normalize_search(right)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    return difflib.SequenceMatcher(None, a, b).ratio()
 
 
 def _author_key(author: AuthorSnapshot | None) -> dict[str, str | None]:

@@ -216,6 +216,13 @@ class QuoteRecord:
     reply: ReplySnapshot | None = None
     reply_missing: bool = False
     source_forward_id: str | None = None
+    tags: list[str] = field(default_factory=list)
+    starred: bool = False
+    starred_at: str | None = None
+    note: str = ""
+    deleted_at: str | None = None
+    deleted_by: str | None = None
+    send_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """转换为可直接写入 JSON 的字典。"""
@@ -228,6 +235,13 @@ class QuoteRecord:
             raise ValueError(f"不支持的群典类型: {record_type}")
         author = value.get("author")
         reply = value.get("reply")
+        raw_tags = value.get("tags") or []
+        tags = (
+            [str(item).strip() for item in raw_tags if str(item).strip()]
+            if isinstance(raw_tags, list)
+            else []
+        )
+        send_count = value.get("send_count", 0)
         return cls(
             id=str(value["id"]),
             type=record_type,
@@ -246,6 +260,15 @@ class QuoteRecord:
             reply=ReplySnapshot.from_dict(reply) if isinstance(reply, dict) else None,
             reply_missing=bool(value.get("reply_missing", False)),
             source_forward_id=_optional_str(value.get("source_forward_id")),
+            tags=list(dict.fromkeys(tags)),
+            starred=bool(value.get("starred", False)),
+            starred_at=_optional_str(value.get("starred_at")),
+            note=str(value.get("note") or ""),
+            deleted_at=_optional_str(value.get("deleted_at")),
+            deleted_by=_optional_str(value.get("deleted_by")),
+            send_count=int(send_count)
+            if isinstance(send_count, int) and send_count >= 0
+            else 0,
         )
 
     # 遍历 -------------------------------------------------------------
@@ -319,6 +342,13 @@ class QuoteRecord:
         if self.type == "message":
             return bool(self.author and self.author.user_id == user_id)
         return any(node.author.user_id == user_id for node in self.iter_nodes())
+
+    def involves_pair(self, user_a: str, user_b: str) -> bool:
+        """两名用户共同出现在同一条记录（转发节点或回复关系）中。"""
+        if user_a == user_b:
+            return self.involves_user(user_a)
+        authors = {author.user_id for author in self.iter_authors() if author.user_id}
+        return user_a in authors and user_b in authors
 
     def has_replies(self) -> bool:
         return self.reply is not None or any(

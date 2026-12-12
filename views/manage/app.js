@@ -1,11 +1,17 @@
-// 群典管理页入口：顶部悬浮岛导航、右下悬浮按钮（快捷菜单 / 草稿保存胶囊）与模块装配。
+// 群典管理页入口：5 模块顶部悬浮岛导航、右下悬浮按钮（快捷菜单 / 草稿保存胶囊）与模块装配。
 
-import { initAudit, initBackup, loadAudit, loadAvatarStats, runExport, runIntegrity } from "./backup.js";
+import {
+  initAudit, initBackup, loadAudit, loadAvatarStats, loadBackupFiles, loadDiagnostics,
+  runExport, runIntegrity, syncBackupGroups,
+} from "./backup.js";
 import { changes, discard, initConfig, isDirty, loadConfig, onShowConfig, save } from "./config.js";
 import {
   $, $$, bridge, confirmAction, hydrate, installOverlays, lightboxOpen, reducedMotion, sheetOpen, task, toast,
 } from "./core.js";
-import { clearAvatarCache, focusSearch, initRecords, loadRecords, loadStats, recordGroups } from "./records.js";
+import { initInsights, loadInsights } from "./insights.js";
+import {
+  clearAvatarCache, currentGroup, focusSearch, initRecords, jumpToFilter, loadRecords, loadStats, recordGroups,
+} from "./records.js";
 
 let view = "records";
 
@@ -31,9 +37,13 @@ function showView(name) {
   });
   $$(".view").forEach((section) => section.classList.toggle("on", section.id === `view-${name}`));
   movePill();
+  if (name === "insights") task(() => loadInsights(currentGroup())).catch(() => {});
   if (name === "config") onShowConfig();
   if (name === "audit") task(loadAudit);
-  if (name === "backup") task(loadAvatarStats).catch(() => {});
+  if (name === "backup") {
+    syncBackupGroups();
+    task(() => Promise.all([loadAvatarStats(), loadBackupFiles(), loadDiagnostics()])).catch(() => {});
+  }
 }
 
 // ── 悬浮按钮：快捷菜单与草稿胶囊 ─────────────
@@ -78,6 +88,7 @@ function onDraftChange(count) {
 async function refreshAll() {
   await loadStats();
   await loadRecords();
+  syncBackupGroups();
 }
 
 async function refreshButton() {
@@ -90,7 +101,9 @@ async function refreshButton() {
   await task(async () => {
     try {
       await Promise.all([refreshAll(), loadConfig()]);
+      if (view === "insights") await loadInsights(currentGroup());
       if (view === "audit") await loadAudit();
+      if (view === "backup") await Promise.all([loadAvatarStats(), loadBackupFiles(), loadDiagnostics()]);
       toast("数据已刷新");
     } catch (error) {
       toast(`刷新失败：${error.message}`, "bad");
@@ -112,8 +125,19 @@ async function main() {
   hydrate(document);
   installOverlays();
   initRecords();
+  initInsights({
+    groups: recordGroups,
+    onFilterTag: (group, tag) => {
+      showView("records");
+      task(() => jumpToFilter({ group, tag }));
+    },
+    onSelectRecord: (group, shortId) => {
+      showView("records");
+      task(() => jumpToFilter({ group, query: shortId }));
+    },
+  });
   initConfig({ groups: recordGroups, onChange: onDraftChange });
-  initBackup({ refresh: refreshAll, onAvatarsCleared: clearAvatarCache });
+  initBackup({ refresh: refreshAll, groups: recordGroups, onAvatarsCleared: clearAvatarCache });
   initAudit();
 
   $("#island").addEventListener("click", (event) => {

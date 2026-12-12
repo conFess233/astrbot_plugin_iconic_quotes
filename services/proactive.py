@@ -1,8 +1,4 @@
-"""定时任务：每日一典、那年今日与自动备份。
-
-定时任务没有消息事件。这里用 ``GroupSession`` 提供发送链路需要的那部分事件接口，
-发送、降级和重试逻辑因此可以与聊天指令共用。
-"""
+"""定时任务：每日一典、那年今日、随机考古、月度典报、自动备份与定期垃圾清理。"""
 
 from __future__ import annotations
 
@@ -23,8 +19,8 @@ from .settings import SettingsService
 from .storage import QuoteStorage
 
 TICK_SECONDS = 30
-# 重启或停机错过推送时间后，超过这个窗口就不再补发，避免半夜突然发消息。
 CATCH_UP_MINUTES = 30
+MAINTENANCE_INTERVAL_SECONDS = 6 * 3600
 
 
 class GroupSession:
@@ -80,11 +76,7 @@ class SessionRegistry:
 
 
 def plugin_enabled(context: Any, umo: str, plugin_name: str) -> bool:
-    """按会话的生效配置判断本插件是否启用。
-
-    AstrBot 4.30 起可按会话覆盖 ``plugin_set`` / ``disabled_plugins``；消息事件由框架过滤，
-    定时推送没有事件，需要自己检查，避免向已禁用本插件的群主动发消息。
-    """
+    """按会话的生效配置判断本插件是否启用。"""
     try:
         config = context.get_config(umo)
         disabled = config.get("disabled_plugins") or []
@@ -127,6 +119,7 @@ class Scheduler:
         self.backups = backups
         self.sessions = sessions
         self._task: asyncio.Task[None] | None = None
+        self._last_maintenance = 0.0
 
     def start(self) -> None:
         if self._task is None:
@@ -150,6 +143,7 @@ class Scheduler:
             await asyncio.sleep(TICK_SECONDS)
 
     async def tick(self, now: datetime) -> None:
+        await self._maintenance()
         await self._auto_backup()
         for group_id, info in list(self.sessions.sessions.items()):
             values = self.settings.for_group(group_id)
@@ -157,7 +151,7 @@ class Scheduler:
                 continue
             if not plugin_enabled(self.context, info["umo"], self.plugin_name):
                 continue
-            for name, enabled, clock, push in (
+            tasks = [
                 (
                     "daily",
                     values["daily_quote_enabled"],
@@ -172,9 +166,49 @@ class Scheduler:
                         event, current, now
                     ),
                 ),
-            ):
+                (
+                    "throwback",
+                    values.get("throwback_enabled", False),
+                    values.get("throwback_time", "21:00"),
+                    lambda event, current: self.operations.push_throwback(
+                        event, current, now
+                    ),
+                ),
+            ]
+            if now.day == 1 and values.get("monthly_report_enabled", False):
+                tasks.append(
+                    (
+                        "monthly_report",
+                        True,
+                        values.get("monthly_report_time", "10:00"),
+                        lambda event, current: self.operations.push_monthly_report(
+                            event, current, now
+                        ),
+                    )
+                )
+            for name, enabled, clock, push in tasks:
                 if enabled:
                     await self._push(name, group_id, info, clock, now, push, values)
+
+    async def _maintenance(self) -> None:
+        """定期清理过期服务卡片、回收站超期记录、过期表情投票与回执链接。"""
+        now = time.monotonic()
+        await asyncio.to_thread(self.operations.cards.t2i.sweep_service_cards)
+        if now - self._last_maintenance < MAINTENANCE_INTERVAL_SECONDS:
+            return
+        self._last_maintenance = now
+        try:
+            retention = int(self.settings.global_view()["trash_retention_days"])
+            if retention > 0:
+                async with self.operations.media_lock:
+                    purged, orphans = await self.storage.purge_expired_trash(retention)
+                    await self.operations.delete_files(orphans)
+                if purged:
+                    logger.info("群典：已自动清理 %s 条过期回收站记录", purged)
+            await self.operations.reactions.prune()
+            await self.storage.prune_sent_links()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("群典：定期维护清理失败，原因=%s", error_reason(exc))
 
     async def _push(
         self,
@@ -189,7 +223,6 @@ class Scheduler:
         key = f"push:{name}:{group_id}"
         if not is_due(now, clock, await self.storage.meta(key)):
             return
-        # 发送前先标记：结果未知时宁可少发一次，也不重复推送。
         await self.storage.set_meta(key, now.date().isoformat())
         try:
             await push(GroupSession(self.context, group_id, info), values)
@@ -209,13 +242,16 @@ class Scheduler:
         last = float(await self.storage.meta("auto_backup_at") or 0)
         if now - last < settings["auto_backup_interval_hours"] * 3600:
             return
-        # 失败时也推迟到下个周期，避免每次轮询都重新打包。
         await self.storage.set_meta("auto_backup_at", str(now))
         fingerprint = await self.storage.backup_fingerprint()
         if fingerprint == await self.storage.meta("auto_backup_fingerprint"):
             return
         try:
-            path = await self.backups.export(settings, auto=True)
+            path = await self.backups.export(
+                settings,
+                auto=True,
+                include_media=bool(settings.get("auto_backup_include_media", True)),
+            )
             await self.storage.set_meta("auto_backup_fingerprint", fingerprint)
             removed = await asyncio.to_thread(
                 self.backups.prune_auto, settings["auto_backup_keep"]
